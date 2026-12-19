@@ -23,6 +23,7 @@ import { COMPOSE_DATA_OWNER_MESSAGE, DIGEST_PATTERN, ENV_KEY_PATTERN, ENV_VALUE_
 import type { Services } from '../services/index.ts';
 import type { Project, ProjectKind } from '../services/projects.ts';
 import { HEALTH_TIMEOUT_SECONDS } from '../services/settings.ts';
+import { renderStaticGuide, STATIC_CI_SECRET, type StaticSnapshot, staticSummarySection } from './static-guide.ts';
 
 /**
  * Where image projects keep their image, one repository per project:
@@ -85,6 +86,8 @@ export type ProjectSnapshot = {
     dataMounts: Array<{ service: string; target: string }>;
     namedVolumes: string[];
   } | null;
+  /** Static projects only. */
+  static: { spa: boolean; currentRelease: string | null; releases: number } | null;
   env: Array<{ key: string; isSecret: boolean }>;
   hasWebhook: boolean;
   /** Env or settings changed in the database since the live version was deployed. */
@@ -124,9 +127,10 @@ export function snapshotProject(s: Services, p: Project): ProjectSnapshot {
     kind: p.kind,
     hostname: p.hostname,
     status: p.status,
-    port: p.image?.containerPort ?? p.compose!.port,
-    healthPath: p.image ? p.image.healthPath : p.compose!.healthPath,
-    routedContainer: p.kind === 'image' ? p.name : composeRoutedContainer(p.name),
+    // A static project has no port or health path; its guide never shows them.
+    port: p.image?.containerPort ?? p.compose?.port ?? 0,
+    healthPath: p.image ? p.image.healthPath : p.compose?.healthPath ?? null,
+    routedContainer: p.kind === 'compose' ? composeRoutedContainer(p.name) : p.name,
     dataHostPath: `${s.files.dir(p.name)}/${DATA_DIR}`,
     image: p.image
       ? {
@@ -141,6 +145,7 @@ export function snapshotProject(s: Services, p: Project): ProjectSnapshot {
         }
       : null,
     compose,
+    static: p.static ? { spa: p.static.spa, currentRelease: p.static.currentRelease, releases: s.projects.listReleases(p.id).length } : null,
     env: s.env.list(p.id).map((e) => ({ key: e.key, isSecret: e.isSecret })),
     hasWebhook: p.hasWebhook,
     pendingChanges: s.deploys.drift(p.id).pendingChanges,
@@ -178,6 +183,9 @@ export type GuideOptions = { ctx: GuideContext; kind?: ProjectKind; project?: Pr
 
 /** The deploy guide as markdown: general, for one kind, or filled in for one project. */
 export function renderDeployGuide({ ctx, kind, project }: GuideOptions): string {
+  if ((project?.kind ?? kind) === 'static') {
+    return renderStaticGuide({ baseDomain: ctx.baseDomain, projectDir: ctx.projectDir, project: project ? staticSnapshot(project) : undefined });
+  }
   const k: Kind = project?.kind ?? kind ?? 'both';
   const name = project?.name ?? '<project>';
   const title = project ? `Deploying ${project.name} (${project.kind} project) to Vibeship` : `Deploying to Vibeship${kind ? ` (${kind} projects)` : ''}`;
@@ -193,8 +201,22 @@ export function renderDeployGuide({ ctx, kind, project }: GuideOptions): string 
     ...(k === 'image' ? [] : [composeSection(name)]),
     webhookSection(k, name, project),
     troubleshootingSection(k, name, ctx),
+    ...(k === 'both' ? [staticSummarySection()] : []),
   ];
   return `${sections.join('\n\n')}\n`;
+}
+
+function staticSnapshot(p: ProjectSnapshot): StaticSnapshot {
+  return {
+    name: p.name,
+    hostname: p.hostname,
+    status: p.status,
+    spa: p.static?.spa ?? false,
+    currentRelease: p.static?.currentRelease ?? null,
+    releases: p.static?.releases ?? 0,
+    hasWebhook: p.hasWebhook,
+    lastDeploy: p.lastDeploy,
+  };
 }
 
 function imageSection(k: Kind, name: string): string {
@@ -534,7 +556,7 @@ function projectSection(p: ProjectSnapshot, ctx: GuideContext): string {
 export function serverInstructions(baseDomain: string): string {
   return `Vibeship deploys apps on one server, each at its own hostname (default <project>.${baseDomain}) behind Caddy. Before shipping anything, call get_deploy_guide: it has the full contract, and given a project it fills in that project's real values.
 
-Projects are "image" (one container from a registry image, deployed pinned by digest) or "compose" (a compose file you write, checked against an allowlist).
+Projects are "image" (one container from a registry image, deployed pinned by digest), "compose" (a compose file you write, checked against an allowlist) or "static" (plain files such as a built Vite site, served by Caddy with no container: create it, then upload_site for a small site or have CI post a .tar.gz to its webhook; get_deploy_guide { kind: "static" } has the details). For a site with no server code, prefer static: it needs no image, registry or Dockerfile.
 
 Image project contract:
 - One image per project at ${IMAGE_REPOSITORY_BASE}/<project>, pushed as :latest and :<git sha>; create the project with imageRef <that repository>:latest.
@@ -555,7 +577,17 @@ deploy returns an id at once: poll get_deploy_logs (pass afterSeq) until healthy
 /** The ship_new_app prompt: the setup order as steps for an agent. */
 export function shipNewAppPrompt(project: string, kind: ProjectKind, baseDomain: string): string {
   const repo = exampleRepository(project);
-  const steps = kind === 'image'
+  const steps = kind === 'static'
+    ? [
+        'Call get_deploy_guide with { "kind": "static" } and read it.',
+        'Check that the site is only files: no server code at runtime, and no secrets in it, since everything is public. If it is built (Vite, Astro, …), note the build folder; it must have index.html at its top.',
+        `Call create_project with { "kind": "static", "name": "${project}" }, adding "spa": true for a single-page app with client-side routing. The hostname defaults to ${project}.${baseDomain}.`,
+        `For a small site (under 1 MiB in all), call upload_site with every file, then poll get_deploy_logs with the deploy id until it is healthy or failed. You are done.`,
+        `For a larger site or deploys on every push: call rotate_webhook for "${project}" (needs an admin token). The URL is returned only once. Store it straight away as the ${STATIC_CI_SECRET} GitHub repository secret, for example with \`gh secret set ${STATIC_CI_SECRET}\` reading it from stdin, and never print it, log it, commit it or repeat it back.`,
+        `Call get_deploy_guide with { "project": "${project}" }, commit its workflow as .github/workflows/deploy.yml, setting SITE_DIR to the build folder, and push to main.`,
+        `Check it with list_deploys for "${project}" and get_deploy_logs until the status is healthy or failed. If the upload was refused, the CI step shows why; follow the guide's Troubleshooting section.`,
+      ]
+    : kind === 'image'
     ? [
         `Call get_deploy_guide with { "kind": "image" } and read it, especially "Persistent data", "Env vars and secrets" and "Webhook and CI".`,
         `Check that the app listens on 0.0.0.0 on a fixed port, writes its state only under ${IMAGE_DATA_MOUNT}, and can write there (${IMAGE_DATA_MOUNT} is owned by root unless dataOwner is set). If the Dockerfile has a non-root USER (e.g. USER node, uid 1000), note its uid:gid for dataOwner. If possible, give it an HTTP health endpoint that answers 2xx.`,

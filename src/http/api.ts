@@ -3,6 +3,7 @@ import { streamSSE } from 'hono/streaming';
 import { z } from 'zod';
 import type { Config } from '../config.ts';
 import { DeployEngine } from '../deploy/engine.ts';
+import { readSiteArchive, STATIC_UPLOAD_LIMIT_BYTES } from '../deploy/static-site.ts';
 import type { LineSink } from '../docker/runner.ts';
 import { AppError } from '../errors.ts';
 import type { DeployTrigger } from '../services/deploys.ts';
@@ -11,6 +12,7 @@ import type { Project } from '../services/projects.ts';
 import type { SettingKey } from '../services/settings.ts';
 import { parseInput } from '../services/validate.ts';
 import { type AppEnv, principal, requireScope } from './auth.ts';
+import { readBodyBytes } from './body.ts';
 
 const POLL_MS = 500;
 const HEARTBEAT_MS = 15_000;
@@ -89,6 +91,15 @@ export function apiRoutes(deps: { config: Config; services: Services }): Hono<Ap
   app.get('/projects/:id/compose/:version', read, (c) =>
     c.json(s.projects.getComposeVersion(project(c).id, intParam(c.req.param('version'), 'Compose version'))));
 
+  // Static sites: upload the built site as a tar or tar.gz body; it is stored as a release and deployed.
+  app.get('/projects/:id/releases', read, (c) => c.json(s.projects.listReleases(project(c).id)));
+  app.post('/projects/:id/releases', deploy, async (c) => {
+    const p = project(c);
+    if (p.kind !== 'static') throw new AppError('validation', `${p.name} is not a static project; only static projects take site uploads`);
+    const files = readSiteArchive(await readBodyBytes(c, STATIC_UPLOAD_LIMIT_BYTES));
+    return c.json(s.deploys.uploadSite(principal(c).ctx, p.id, files, trigger(c)), 202);
+  });
+
   app.get('/projects/:id/deploys', read, (c) => {
     const { limit } = parseInput(ListQuery, c.req.query());
     return c.json(s.deploys.list(project(c).id, limit ?? 20));
@@ -114,6 +125,7 @@ export function apiRoutes(deps: { config: Config; services: Services }): Hono<Ap
   app.get('/projects/:id/logs', read, async (c) => {
     const p = project(c);
     const q = parseInput(LogsQuery, c.req.query());
+    if (p.kind === 'static') throw new AppError('not_found', `${p.name} is a static site, served by Caddy without a container, so it has no logs`);
     const container = DeployEngine.routedContainer(p);
     if (!(await s.docker.inspectContainer(container))) throw new AppError('not_found', `${p.name} has no container; deploy it first`);
 

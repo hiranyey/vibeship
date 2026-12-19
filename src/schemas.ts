@@ -70,17 +70,26 @@ export const ComposeVersionFields = z.object({
 });
 export type ComposeVersionFields = z.infer<typeof ComposeVersionFields>;
 
+/** Static projects: whether unknown paths serve /index.html (a single-page app) instead of a 404. */
+export const StaticSourceFields = z.object({
+  spa: z.boolean().optional(),
+});
+
+/** Only image projects take these; refused on the others rather than ignored. */
+export const IMAGE_ONLY_FIELDS = ['imageRef', 'containerPort', 'registryId', 'healthPath', 'memLimit', 'dataOwner'] as const;
+
 export const CreateProjectInput = z.discriminatedUnion('kind', [
   z.object({ kind: z.literal('image'), name: ProjectName, hostname: Hostname.optional() }).extend(ImageSourceFields.shape),
   z.object({ kind: z.literal('compose'), name: ProjectName, hostname: Hostname.optional() }).extend(ComposeVersionFields.shape)
     // Refused rather than silently dropped, so nobody thinks it applies. null is "not set" and is fine.
     .extend({ dataOwner: z.null({ error: COMPOSE_DATA_OWNER_MESSAGE }).optional() }),
+  z.strictObject({ kind: z.literal('static'), name: ProjectName, hostname: Hostname.optional() }).extend(StaticSourceFields.shape),
 ]);
 export type CreateProjectInput = z.infer<typeof CreateProjectInput>;
 
 /** Name and kind never change. Compose changes go through a new compose version. */
 export const UpdateProjectInput = z
-  .object({ hostname: Hostname })
+  .object({ hostname: Hostname, spa: z.boolean() })
   .extend(ImageSourceFields.shape)
   .partial()
   .refine((v) => Object.keys(v).length > 0, 'nothing to update');
@@ -118,6 +127,7 @@ export type ReplaceEnvInput = z.infer<typeof ReplaceEnvInput>;
 
 export const DeployInput = z
   .object({
+    /** Image projects: an image digest. Static projects: a release digest. */
     digest: Digest.optional(),
     composeVersion: z.number().int().positive().optional(),
   })

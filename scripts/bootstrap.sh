@@ -146,9 +146,10 @@ else
   docker network create --internal --subnet "$ADMIN_SUBNET" caddy-admin >/dev/null
   note "Created internal network caddy-admin"
 fi
-install -d -m 755 "$STACK_ROOT" "$STACK_ROOT/caddy"
+# _static holds static projects' releases; Caddy mounts it read-only and serves it.
+install -d -m 755 "$STACK_ROOT" "$STACK_ROOT/caddy" "$STACK_ROOT/_static"
 install -d -m 700 "$STACK_ROOT/caddy/certs" "$STACK_ROOT/vibeship" "$STACK_ROOT/vibeship/data"
-note "$STACK_ROOT/{caddy,vibeship} are ready"
+note "$STACK_ROOT/{caddy,vibeship,_static} are ready"
 
 # 3. The Vibeship image.
 

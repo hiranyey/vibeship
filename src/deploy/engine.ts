@@ -4,15 +4,16 @@ import type { Db } from '../db/db.ts';
 import { pinned } from '../docker/image-ref.ts';
 import type { DockerRunner, LineSink } from '../docker/runner.ts';
 import type { EnvService } from '../services/env.ts';
-import type { ComposeVersionWithYaml, Project, ProjectService } from '../services/projects.ts';
+import { type ComposeVersionWithYaml, type Project, type ProjectService, upstream as projectUpstream } from '../services/projects.ts';
 import type { RegistryService } from '../services/registries.ts';
 import type { SettingsService } from '../services/settings.ts';
 import type { ProjectFiles, RenderedFile } from './files.ts';
 import { HEALTH_POLL_MS, HEALTH_STABLE_MS, type HealthTiming, type HttpProbe, healthUrl, waitHealthy } from './health.ts';
 import { parseDataOwner } from '../schemas.ts';
-import { COMPOSE_FILE, DATA_DIR, ENV_FILE, ENV_FILE_MODE } from './layout.ts';
+import { COMPOSE_FILE, DATA_DIR, ENV_FILE, ENV_FILE_MODE, STATIC_INDEX } from './layout.ts';
 import type { DeployLogs } from './logs.ts';
 import { renderEnvFile, renderImageCompose } from './render.ts';
+import { formatBytes, type StaticFiles, StaticReleases } from './static-site.ts';
 
 /** The deploy log line after `data/` was given to its owner; the guide quotes it. */
 export const dataOwnerLogLine = (owner: string) => `Data folder owned by ${owner}`;
@@ -33,6 +34,7 @@ export type EngineDeps = {
   settings: SettingsService;
   logs: DeployLogs;
   files: ProjectFiles;
+  releases: StaticReleases;
   docker: DockerRunner;
   caddy: CaddyApi;
   probe: HttpProbe;
@@ -55,6 +57,8 @@ type Release = {
   container: string;
   port: number;
   healthPath: string | null;
+  /** Static releases only: the folder Caddy serves instead of proxying to a container. */
+  site?: StaticFiles;
   /** Records this release as the project's healthy version. */
   markCurrent: () => void;
 };
@@ -95,7 +99,10 @@ export class DeployEngine {
       system(`Deploy #${deployId} of ${project.name} (${row.trigger}, by ${row.actor})`);
       previous = this.current(project);
 
-      if (project.kind === 'image') {
+      if (project.kind === 'static') {
+        target = this.#staticRelease(project, row.digest);
+        this.#checkStatic(project, target.label, system);
+      } else if (project.kind === 'image') {
         const { imageRef, registryId } = project.image!;
         const auth = this.#d.registries.authFor(imageRef, registryId);
         const ref = row.digest ? pinned(imageRef, row.digest) : imageRef;
@@ -123,10 +130,12 @@ export class DeployEngine {
         await this.#d.docker.composePull(this.#target(project), this.#d.registries.allAuths(), sink);
       }
 
-      progress.started = true;
-      system(`Starting ${project.name} (${target.label})`);
-      await this.#d.docker.composeUp(this.#target(project), sink);
-      await this.#health(project, target, system);
+      if (project.kind !== 'static') {
+        progress.started = true;
+        system(`Starting ${project.name} (${target.label})`);
+        await this.#d.docker.composeUp(this.#target(project), sink);
+        await this.#health(project, target, system);
+      }
       await this.#route(project, target, system);
 
       db.transaction(() => {
@@ -152,6 +161,10 @@ export class DeployEngine {
 
   /** The project's last healthy version, or null if it never deployed. */
   current(project: Project): Release | null {
+    if (project.kind === 'static') {
+      const digest = project.static?.currentRelease;
+      return digest ? this.#staticRelease(project, digest) : null;
+    }
     if (project.kind === 'image') {
       const digest = project.image?.currentDigest;
       return digest ? this.#imageRelease(project, digest) : null;
@@ -167,7 +180,7 @@ export class DeployEngine {
 
   /** The routed container's name, for health checks and logs. */
   static routedContainer(project: Pick<Project, 'kind' | 'name'>): string {
-    return project.kind === 'image' ? project.name : composeRoutedContainer(project.name);
+    return project.kind === 'compose' ? composeRoutedContainer(project.name) : project.name;
   }
 
   #envFile(project: Project): RenderedFile {
@@ -192,6 +205,32 @@ export class DeployEngine {
       healthPath: image.healthPath,
       markCurrent: () => this.#d.db.run('UPDATE image_sources SET current_digest = ? WHERE project_id = ?', digest, project.id),
     };
+  }
+
+  /** A static release: no files in the project folder and no container, only the folder Caddy serves. */
+  #staticRelease(project: Project, digest: string | null): Release {
+    if (!digest) throw new Error('no release to deploy; upload the site first');
+    return {
+      key: `release:${digest}`,
+      label: digest,
+      files: [],
+      container: '',
+      port: 0,
+      healthPath: null,
+      site: StaticReleases.routeFiles(project.name, digest, project.static?.spa ?? false),
+      markCurrent: () => this.#d.db.run('UPDATE static_sources SET current_release = ? WHERE project_id = ?', digest, project.id),
+    };
+  }
+
+  /** In place of a health check: the release is on disk with its index.html. Throws a deploy failure reason. */
+  #checkStatic(project: Project, digest: string, system: (line: string) => void): void {
+    const info = this.#d.db.get<{ file_count: number; size_bytes: number }>(
+      'SELECT file_count, size_bytes FROM static_releases WHERE project_id = ? AND digest = ?', project.id, digest,
+    );
+    if (!info || !this.#d.releases.has(project.name, digest)) {
+      throw new Error(`release ${digest} is no longer on disk; upload the site again`);
+    }
+    system(`Release ${digest}: ${info.file_count} ${info.file_count === 1 ? 'file' : 'files'}, ${formatBytes(info.size_bytes)}, with ${STATIC_INDEX}`);
   }
 
   #composeRelease(project: Project, version: ComposeVersionWithYaml): Release {
@@ -294,11 +333,11 @@ export class DeployEngine {
     const route = this.#d.db.get<{ id: number }>('SELECT id FROM routes WHERE project_id = ? ORDER BY id LIMIT 1', project.id);
     if (!route) throw new Error(`Project ${project.name} has no route`);
     // A compose version can change the port, so the route follows what is live.
-    const upstream = `${project.name}:${release.port}`;
+    const upstream = projectUpstream(project.name, release.site ? null : release.port);
     this.#d.db.run('UPDATE routes SET upstream = ? WHERE id = ?', upstream, route.id);
     try {
-      await this.#d.caddy.upsertRoute({ routeId: route.id, hostname: project.hostname, upstream });
-      system(`Routing ${project.hostname} to ${upstream}`);
+      await this.#d.caddy.upsertRoute({ routeId: route.id, hostname: project.hostname, upstream, ...(release.site ? { files: release.site } : {}) });
+      system(release.site ? `Serving ${project.hostname} from the files of ${release.label}` : `Routing ${project.hostname} to ${upstream}`);
     } catch (err) {
       // The app is healthy; the periodic route sync will retry, so don't fail the deploy.
       system(`Warning: could not update the Caddy route yet: ${(err as Error).message}`);

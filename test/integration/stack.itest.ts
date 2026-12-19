@@ -15,6 +15,7 @@ import { after, before, test } from 'node:test';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { makeTarGz } from '../tar.ts';
 
 const ROOT = new URL('../../', import.meta.url).pathname;
 const fixtures = JSON.parse(readFileSync(`${ROOT}.dev/fixtures.json`, 'utf8')) as Record<string, string>;
@@ -23,7 +24,8 @@ const HELLO = 'it-hello';
 const PROBE = 'it-probe';
 const TWO = ['it-two-a', 'it-two-b'] as const;
 const MCP_APP = 'it-mcp';
-const PROJECTS = [HELLO, PROBE, ...TWO, MCP_APP];
+const STATIC_APP = 'it-static';
+const PROJECTS = [HELLO, PROBE, ...TWO, MCP_APP, STATIC_APP];
 const VIBESHIP = 'vibeship.localhost';
 
 type Deploy = { id: number; status: string; trigger: string; digest: string | null; failureReason: string | null };
@@ -35,13 +37,13 @@ function http(
   host: string,
   method: string,
   path: string,
-  opts: { token?: string; body?: unknown; timeoutMs?: number; headers?: Record<string, string> } = {},
+  opts: { token?: string; body?: unknown; raw?: Buffer; timeoutMs?: number; headers?: Record<string, string> } = {},
 ): Promise<Res> {
   return new Promise((resolve, reject) => {
-    const payload = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    const payload = opts.raw ?? (opts.body === undefined ? undefined : JSON.stringify(opts.body));
     const headers: Record<string, string> = { ...opts.headers, host };
     if (opts.token) headers.authorization = `Bearer ${opts.token}`;
-    if (payload !== undefined) headers['content-type'] = 'application/json';
+    if (opts.body !== undefined) headers['content-type'] = 'application/json';
     // A fresh connection each time: Caddy closes idle keep-alive connections
     // whenever its config reloads (every route change), which would make a
     // reused socket hang up.
@@ -365,4 +367,26 @@ test('an agent with a deploy token creates, deploys, debugs and fixes a project 
   } finally {
     await client.close();
   }
+});
+
+test('a static site uploads over the API, Caddy serves it from disk with no container, and stop drops it', async () => {
+  await api('POST', '/projects', { kind: 'static', name: STATIC_APP, spa: true });
+  const archive = makeTarGz([{ name: 'index.html', data: '<h1>static ok</h1>' }, { name: 'assets/app.js', data: 'console.log(1)' }]);
+  const up = await http(VIBESHIP, 'POST', `/api/projects/${STATIC_APP}/releases`, { token: admin, raw: archive, headers: { 'content-type': 'application/gzip' } });
+  assert.equal(up.status, 202, up.body);
+  assert.equal((await wait(up.json<{ deploy: { id: number } }>().deploy.id)).status, 'healthy');
+
+  const host = `${STATIC_APP}.localhost`;
+  const page = await until('the static site', async () => {
+    const r = await http(host, 'GET', '/');
+    return r.status === 200 ? r : undefined;
+  });
+  assert.match(page.body, /static ok/);
+  assert.equal((await http(host, 'GET', '/assets/app.js')).body, 'console.log(1)');
+  // spa: true sends unknown paths to index.html for the app's router.
+  assert.match((await http(host, 'GET', '/some/client/route')).body, /static ok/);
+  assert.deepEqual(docker('ps', '-q', '--filter', `label=com.docker.compose.project=${STATIC_APP}`).trim(), '');
+
+  await api('POST', `/projects/${STATIC_APP}/stop`);
+  await until('a 404 once stopped', async () => (await http(host, 'GET', '/')).status === 404 || undefined);
 });

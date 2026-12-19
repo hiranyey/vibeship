@@ -7,11 +7,12 @@ import type { DeployEngine, DeployStatus } from '../deploy/engine.ts';
 import type { FileDrift, ProjectFiles } from '../deploy/files.ts';
 import type { DeployLogs, LogLine } from '../deploy/logs.ts';
 import type { DeployQueue } from '../deploy/queue.ts';
+import { checkSite, type SiteFile, siteDigest, STATIC_KEEP_RELEASES, type StaticReleases } from '../deploy/static-site.ts';
 import type { ContainerSummary, DockerRunner, LifecycleAction } from '../docker/runner.ts';
 import { AppError, notFound } from '../errors.ts';
 import { DeployInput } from '../schemas.ts';
 import type { AuditLog } from './audit.ts';
-import type { Project, ProjectService } from './projects.ts';
+import type { Project, ProjectService, StaticRelease } from './projects.ts';
 import { parseInput } from './validate.ts';
 
 export type DeployTrigger = 'webhook' | 'ui' | 'api' | 'mcp' | 'recovery';
@@ -70,6 +71,7 @@ export class DeployService {
   readonly #queue: DeployQueue;
   readonly #logs: DeployLogs;
   readonly #files: ProjectFiles;
+  readonly #releases: StaticReleases;
   readonly #docker: DockerRunner;
   readonly #caddy: CaddyApi;
 
@@ -81,6 +83,7 @@ export class DeployService {
     queue: DeployQueue;
     logs: DeployLogs;
     files: ProjectFiles;
+    releases: StaticReleases;
     docker: DockerRunner;
     caddy: CaddyApi;
   }) {
@@ -91,6 +94,7 @@ export class DeployService {
     this.#queue = deps.queue;
     this.#logs = deps.logs;
     this.#files = deps.files;
+    this.#releases = deps.releases;
     this.#docker = deps.docker;
     this.#caddy = deps.caddy;
   }
@@ -101,7 +105,11 @@ export class DeployService {
     const deploy = this.#db.transaction(() => {
       const project = this.#projects.get(projectId);
       let composeVersionId: number | null = null;
-      if (project.kind === 'compose') {
+      let digest = input.digest ?? null;
+      if (project.kind === 'static') {
+        if (input.composeVersion) throw new AppError('validation', 'composeVersion only applies to compose projects');
+        digest = this.#releaseToDeploy(project, input.digest);
+      } else if (project.kind === 'compose') {
         if (input.digest) throw new AppError('validation', 'digest only applies to image projects; pass composeVersion');
         // The latest saved version unless one is named, e.g. to go back to an earlier one.
         composeVersionId = this.#projects.getComposeVersion(projectId, input.composeVersion ?? project.compose!.version).id;
@@ -110,16 +118,77 @@ export class DeployService {
       }
       const { lastInsertRowid: id } = this.#db.run(
         'INSERT INTO deploys (project_id, trigger, digest, compose_version_id, actor) VALUES (?, ?, ?, ?, ?)',
-        projectId, trigger, input.digest ?? null, composeVersionId, actorLabel(ctx.actor),
+        projectId, trigger, digest, composeVersionId, actorLabel(ctx.actor),
       );
       const version = project.kind === 'compose'
         ? { composeVersion: input.composeVersion ?? project.compose!.version }
-        : { digest: input.digest ?? 'latest' };
+        : { digest: digest ?? 'latest' };
       this.#audit.record(ctx, 'deploy.request', `deploy:${id}`, { project: project.name, ...version, trigger });
       return this.get(id);
     });
     this.#queue.kick(projectId);
     return deploy;
+  }
+
+  /**
+   * Stores an uploaded static site as a release and queues its deploy. The
+   * files are checked first (see `checkSite`), so a bad upload changes nothing.
+   * Old releases beyond the newest few are deleted, except the live one.
+   */
+  uploadSite(ctx: RequestContext, projectId: number, files: SiteFile[], trigger: Exclude<DeployTrigger, 'recovery'>): { release: StaticRelease; deploy: Deploy } {
+    const project = this.#projects.get(projectId);
+    if (project.kind !== 'static') {
+      throw new AppError('validation', `${project.name} is ${project.kind === 'image' ? 'an image' : 'a compose'} project; only static projects take site uploads`);
+    }
+    const sizeBytes = checkSite(files);
+    const digest = siteDigest(files);
+    this.#releases.write(project.name, digest, files);
+    const by = actorLabel(ctx.actor);
+    this.#db.transaction(() => {
+      // Uploading a release again makes it the newest.
+      this.#db.run(
+        `INSERT INTO static_releases (project_id, digest, file_count, size_bytes, created_by) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (project_id, digest) DO UPDATE SET created_by = excluded.created_by, created_at = excluded.created_at`,
+        project.id, digest, files.length, sizeBytes, by,
+      );
+      this.#audit.record(ctx, 'release.upload', `project:${project.id}`, { name: project.name, digest, files: files.length, bytes: sizeBytes });
+    });
+    const deploy = this.request(ctx, project.id, { digest }, trigger);
+    this.#pruneReleases(project.id);
+    const release = this.#projects.listReleases(project.id).find((r) => r.digest === digest)!;
+    return { release, deploy };
+  }
+
+  /** The release a static deploy goes live with: the one named, or the newest upload. */
+  #releaseToDeploy(project: Project, digest: string | undefined): string {
+    const row = digest
+      ? this.#db.get<{ digest: string }>('SELECT digest FROM static_releases WHERE project_id = ? AND digest = ?', project.id, digest)
+      : this.#db.get<{ digest: string }>('SELECT digest FROM static_releases WHERE project_id = ? ORDER BY created_at DESC, digest LIMIT 1', project.id);
+    if (!row) {
+      throw digest
+        ? new AppError('not_found', `${project.name} has no release ${digest}; list_releases shows the ones kept`)
+        : new AppError('validation', `${project.name} has no uploaded site yet; upload one first`);
+    }
+    return row.digest;
+  }
+
+  /** Keeps the newest releases, the live one, and any a queued deploy will need. */
+  #pruneReleases(projectId: number): void {
+    const project = this.#projects.get(projectId);
+    const keep = new Set(
+      this.#db.all<{ digest: string }>(
+        `SELECT digest FROM static_releases WHERE project_id = ? ORDER BY created_at DESC, digest LIMIT ?`, projectId, STATIC_KEEP_RELEASES,
+      ).map((r) => r.digest),
+    );
+    if (project.static?.currentRelease) keep.add(project.static.currentRelease);
+    for (const { digest } of this.#db.all<{ digest: string }>(
+      `SELECT digest FROM deploys WHERE project_id = ? AND status IN ('queued', 'running') AND digest IS NOT NULL`, projectId,
+    )) keep.add(digest);
+    for (const { digest } of this.#db.all<{ digest: string }>('SELECT digest FROM static_releases WHERE project_id = ?', projectId)) {
+      if (keep.has(digest)) continue;
+      this.#releases.remove(project.name, digest);
+      this.#db.run('DELETE FROM static_releases WHERE project_id = ? AND digest = ?', projectId, digest);
+    }
   }
 
   get(id: number): Deploy {
@@ -156,8 +225,10 @@ export class DeployService {
       hostname: p.hostname,
       liveVersion: p.kind === 'image'
         ? p.image?.currentDigest ?? null
-        : p.deployedComposeVersion === null ? null : `compose version ${p.deployedComposeVersion}`,
-      containers: await this.#docker.projectContainers(p.name),
+        : p.kind === 'static'
+          ? p.static?.currentRelease ?? null
+          : p.deployedComposeVersion === null ? null : `compose version ${p.deployedComposeVersion}`,
+      containers: p.kind === 'static' ? [] : await this.#docker.projectContainers(p.name),
       lastDeploy: last ?? null,
     };
   }
@@ -171,12 +242,14 @@ export class DeployService {
     const project = this.#projects.get(projectId);
     this.#checkIdle(project);
     const dir = this.#files.dir(project.name);
-    if (!existsSync(join(dir, 'compose.yaml')) || !this.#engine.current(project)) {
+    const live = this.#engine.current(project);
+    if (!live || (project.kind !== 'static' && !existsSync(join(dir, 'compose.yaml')))) {
       throw new AppError('conflict', `${project.name} has not been deployed yet`);
     }
     const route = this.#db.get<{ id: number; hostname: string; upstream: string }>('SELECT id, hostname, upstream FROM routes WHERE project_id = ?', projectId);
 
-    await this.#docker.composeLifecycle({ project: project.name, dir }, action, () => {});
+    // A static site has no containers: stopping it only drops the route.
+    if (project.kind !== 'static') await this.#docker.composeLifecycle({ project: project.name, dir }, action, () => {});
     const status = action === 'stop' ? 'stopped' : 'running';
     this.#db.transaction(() => {
       this.#db.run(`UPDATE projects SET status = ? WHERE id = ?`, status, projectId);
@@ -186,7 +259,7 @@ export class DeployService {
     if (route) {
       const change = action === 'stop'
         ? this.#caddy.deleteRoute(route.id)
-        : this.#caddy.upsertRoute({ routeId: route.id, hostname: route.hostname, upstream: route.upstream });
+        : this.#caddy.upsertRoute({ routeId: route.id, hostname: route.hostname, upstream: route.upstream, ...(live.site ? { files: live.site } : {}) });
       await change.catch(() => {});
     }
     return this.status(projectId);
@@ -213,6 +286,8 @@ export class DeployService {
       await this.#caddy.deleteRoute(id).catch(() => {});
     }
     this.#files.remove(project.name, { deleteData: opts.deleteData ?? false });
+    // Releases are build output, not data: they always go.
+    if (project.kind === 'static') this.#releases.removeAll(project.name);
     this.#projects.delete(ctx, projectId);
   }
 }

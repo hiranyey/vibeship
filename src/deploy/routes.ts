@@ -1,5 +1,8 @@
 import type { CaddyApi, RouteSpec } from '../caddy/client.ts';
 import type { Db } from '../db/db.ts';
+import { StaticReleases } from './static-site.ts';
+
+type RouteRow = { routeId: number; hostname: string; upstream: string; name: string; spa: number | null; release: string | null };
 
 /** How often routes are pushed to Caddy, so a hostname or port change reaches it within this long. */
 export const ROUTE_SYNC_INTERVAL_MS = 10_000;
@@ -22,14 +25,21 @@ export class RouteSync {
 
   /** Routes for projects that have a healthy version to serve. */
   desired(): RouteSpec[] {
-    return this.#db.all<RouteSpec>(
-      `SELECT r.id AS routeId, r.hostname, r.upstream
+    return this.#db.all<RouteRow>(
+      `SELECT r.id AS routeId, r.hostname, r.upstream, p.name, s.spa, s.current_release AS release
        FROM routes r
        JOIN projects p ON p.id = r.project_id
        LEFT JOIN image_sources i ON i.project_id = p.id
-       WHERE (i.current_digest IS NOT NULL OR p.current_compose_version_id IS NOT NULL) AND p.status != 'stopped'
+       LEFT JOIN static_sources s ON s.project_id = p.id
+       WHERE (i.current_digest IS NOT NULL OR p.current_compose_version_id IS NOT NULL OR s.current_release IS NOT NULL)
+         AND p.status != 'stopped'
        ORDER BY r.id`,
-    );
+    ).map((r) => ({
+      routeId: r.routeId,
+      hostname: r.hostname,
+      upstream: r.upstream,
+      ...(r.release ? { files: StaticReleases.routeFiles(r.name, r.release, r.spa === 1) } : {}),
+    }));
   }
 
   async reconcile(): Promise<boolean> {

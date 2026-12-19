@@ -67,6 +67,15 @@ Then log in at `https://vibeship.hiranyey.dev`.
 
 A push to `main` then builds, pushes and posts the digest; Vibeship pulls that digest, health checks it and only then routes `<app>.hiranyey.dev` to it.
 
+## 5. Deploying a static site
+
+For a site with no server code (a Vite, Astro or plain HTML build), skip the image, registry and Dockerfile: Caddy serves the files itself.
+
+1. In Vibeship, create a static project (tick *Single-page app* if it uses client-side routing).
+2. Either upload a `.tar.gz` of the build folder's contents on its Releases tab (`tar -czf site.tar.gz -C dist .`), or, for deploys on every push, create the webhook URL on its Settings tab, copy `examples/github-actions/deploy-static.yml` to the site's repository as `.github/workflows/deploy.yml`, set `SITE_DIR` to the build folder and add the `WEBHOOK_URL` secret. No registry secrets are needed. The file is generated from `githubStaticWorkflow` in `src/mcp/static-guide.ts`.
+
+Each upload becomes a release under `/opt/stack/_static/<project>/`, and the deploy switches `<site>.hiranyey.dev` to it in about a second. The Releases tab puts an earlier release back. An agent can do all of this over MCP, and for a small site send the files with `upload_site`, with no CI at all.
+
 ## Updating Vibeship
 
 Vibeship never redeploys itself. To update it:
@@ -75,10 +84,12 @@ Vibeship never redeploys itself. To update it:
 cd /opt/vibeship-src && git pull && VIBESHIP_HOST=vibeship.hiranyey.dev CLOUDFLARE_ONLY=1 scripts/bootstrap.sh
 ```
 
+Re-run the script, rather than only rebuilding the image, when an update changes Caddy's setup: the update that added static projects gives Caddy a read-only mount of `/opt/stack/_static`, which the script creates and adds to `/opt/stack/caddy/compose.yaml` (Caddy is recreated with it, and its route sync restores every route within seconds). Until then, static projects deploy but answer 404.
+
 Settings are kept in `/opt/stack/vibeship/.env`, so a re-run needs only `VIBESHIP_HOST` (plus `CLOUDFLARE_ONLY=1` if you use it). A deploy cut off by the restart is marked failed and the last healthy version is brought back. To change a setting, pass it again; to rotate the origin certificate, pass `ORIGIN_CERT` and `ORIGIN_KEY` again. The script refuses to replace an existing `MASTER_KEY`.
 
 ## Moving to a new server
 
-Stop both stacks, copy `/opt/stack` to the new VM as is (its `vibeship/.env` holds `MASTER_KEY` and the settings, `caddy/certs` the certificate), then clone the repository there and run `VIBESHIP_HOST=vibeship.hiranyey.dev scripts/bootstrap.sh`. Each project's `data/` folder comes along inside `/opt/stack/<project>`; named compose volumes are Docker volumes and need copying separately, e.g. `docker run --rm -v <volume>:/v -v "$PWD":/out alpine tar czf /out/<volume>.tgz -C /v .`.
+Stop both stacks, copy `/opt/stack` to the new VM as is (its `vibeship/.env` holds `MASTER_KEY` and the settings, `caddy/certs` the certificate), then clone the repository there and run `VIBESHIP_HOST=vibeship.hiranyey.dev scripts/bootstrap.sh`. Each project's `data/` folder comes along inside `/opt/stack/<project>`, and static sites' releases inside `/opt/stack/_static`; named compose volumes are Docker volumes and need copying separately, e.g. `docker run --rm -v <volume>:/v -v "$PWD":/out alpine tar czf /out/<volume>.tgz -C /v .`.
 
 To start fresh on a new server but keep an existing database, pass the old key as `MASTER_KEY=...` on the first run.

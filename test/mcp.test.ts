@@ -41,8 +41,8 @@ function harness(t: TestContext) {
   return { ...s, app, agent };
 }
 
-const READ_TOOLS = ['get_container_logs', 'get_deploy_guide', 'get_deploy_logs', 'get_project', 'get_resource_usage', 'get_status', 'list_deploys', 'list_projects', 'list_registries'];
-const DEPLOY_TOOLS = ['create_project', 'deploy', 'restart', 'set_env', 'start', 'stop', 'update_compose', 'update_project'];
+const READ_TOOLS = ['get_container_logs', 'get_deploy_guide', 'get_deploy_logs', 'get_project', 'get_resource_usage', 'get_status', 'list_deploys', 'list_projects', 'list_registries', 'list_releases'];
+const DEPLOY_TOOLS = ['create_project', 'deploy', 'restart', 'set_env', 'start', 'stop', 'update_compose', 'update_project', 'upload_site'];
 
 test('/mcp takes only bearer API tokens, over POST', async (t) => {
   const h = harness(t);
@@ -213,7 +213,7 @@ test('rotate_webhook returns a working URL once, and rotating replaces it', asyn
   assert.ok(actions.includes('webhook.create') && actions.includes('webhook.rotate'));
 
   await call('create_project', { kind: 'compose', name: 'stack', composeYaml: 'services:\n  app:\n    image: nginx:1.29\n', routedService: 'app', port: 80 });
-  assert.match((await call('rotate_webhook', { project: 'stack' })).error ?? '', /^validation: .*only image projects/);
+  assert.match((await call('rotate_webhook', { project: 'stack' })).error ?? '', /^validation: .*compose projects do not/);
 });
 
 test('delete_project is admin only, and errors come back as tool errors', async (t) => {

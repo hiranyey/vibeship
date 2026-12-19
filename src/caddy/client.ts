@@ -3,7 +3,12 @@ export const CADDY_SERVER = 'vibeship';
 /** Routes Vibeship manages carry an `@id` with this prefix; others are left alone. */
 const ID_PREFIX = 'vs-route-';
 
-export type RouteSpec = { routeId: number; hostname: string; upstream: string };
+/**
+ * One project's route. A container route proxies to `upstream`; a static
+ * project's route (with `files`) serves the folder of its live release
+ * instead, and its `upstream` is only a label.
+ */
+export type RouteSpec = { routeId: number; hostname: string; upstream: string; files?: { root: string; spa: boolean } };
 
 export interface CaddyApi {
   upsertRoute(route: RouteSpec): Promise<void>;
@@ -12,24 +17,71 @@ export interface CaddyApi {
   reconcile(routes: RouteSpec[]): Promise<boolean>;
 }
 
+type CaddyHandler = {
+  handler?: string;
+  upstreams?: Array<{ dial?: string }>;
+  routes?: CaddyRoute[];
+  root?: string;
+  uri?: string;
+  [key: string]: unknown;
+};
+
 type CaddyRoute = {
   '@id'?: string;
-  match?: Array<{ host?: string[] }>;
-  handle?: Array<{ handler?: string; upstreams?: Array<{ dial?: string }> }>;
+  match?: Array<Record<string, unknown> & { host?: string[] }>;
+  handle?: CaddyHandler[];
+  terminal?: boolean;
 };
+
+/** Served with the files of every static site. HTML and assets are revalidated with their ETag, so a new release shows at once. */
+export const STATIC_RESPONSE_HEADERS = { 'Cache-Control': ['no-cache'], 'X-Content-Type-Options': ['nosniff'] };
+
+/**
+ * Serves a static release: a path that is a file (or a folder, which
+ * redirects to its trailing slash and serves its index.html) is sent as it
+ * is. Anything else gets /index.html with 200 for a single-page app, or the
+ * site's own 404.html with status 404 if it has one, or a plain 404.
+ */
+function staticHandler(files: { root: string; spa: boolean }): CaddyHandler {
+  const path = '{http.request.uri.path}';
+  const fallback: CaddyRoute[] = files.spa
+    ? [{ handle: [{ handler: 'rewrite', uri: '/index.html' }, { handler: 'file_server' }] }]
+    : [
+        {
+          match: [{ file: { try_files: ['/404.html'] } }],
+          handle: [{ handler: 'rewrite', uri: '/404.html' }, { handler: 'file_server', status_code: 404 }],
+          terminal: true,
+        },
+        { handle: [{ handler: 'static_response', status_code: 404, body: 'Not found\n' }] },
+      ];
+  return {
+    handler: 'subroute',
+    routes: [
+      // The file matcher and file_server both read the root from this variable.
+      { handle: [{ handler: 'vars', root: files.root }, { handler: 'headers', response: { set: STATIC_RESPONSE_HEADERS } }] },
+      { match: [{ file: { try_files: [path, `${path}/`] } }], handle: [{ handler: 'file_server' }], terminal: true },
+      ...fallback,
+    ],
+  };
+}
 
 export function routeJson(r: RouteSpec): CaddyRoute & { terminal: true } {
   return {
     '@id': `${ID_PREFIX}${r.routeId}`,
     match: [{ host: [r.hostname] }],
-    handle: [{ handler: 'reverse_proxy', upstreams: [{ dial: r.upstream }] }],
+    handle: [r.files ? staticHandler(r.files) : { handler: 'reverse_proxy', upstreams: [{ dial: r.upstream }] }],
     terminal: true,
   };
 }
 
 /** Reduces a route to what Vibeship sets, to compare Caddy's state with the database. */
 function summary(r: CaddyRoute): string {
-  return JSON.stringify([r['@id'], r.match?.[0]?.host, r.handle?.[0]?.upstreams?.[0]?.dial]);
+  const first = r.handle?.[0];
+  const inner = first?.handler === 'subroute' ? first.routes ?? [] : [];
+  const handlers = inner.flatMap((route) => route.handle ?? []);
+  const root = handlers.find((h) => h.handler === 'vars')?.root;
+  const spa = handlers.some((h) => h.handler === 'rewrite' && h.uri === '/index.html');
+  return JSON.stringify([r['@id'], r.match?.[0]?.host, first?.upstreams?.[0]?.dial, root ?? null, root ? spa : null]);
 }
 
 export class CaddyClient implements CaddyApi {

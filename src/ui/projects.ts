@@ -2,6 +2,8 @@ import { type Context, Hono } from 'hono';
 import { html, raw } from 'hono/html';
 import type { Config } from '../config.ts';
 import { DeployEngine } from '../deploy/engine.ts';
+import { STATIC_INDEX } from '../deploy/layout.ts';
+import { formatBytes, readSiteArchive, STATIC_UPLOAD_LIMIT_BYTES } from '../deploy/static-site.ts';
 import { AppError } from '../errors.ts';
 import { type AppEnv, principal } from '../http/auth.ts';
 import { SetEnvInput } from '../schemas.ts';
@@ -20,9 +22,9 @@ import { hostPanel, projectPanel, usageCell } from './metrics.ts';
 import { type Names, names } from './names.ts';
 import type { View } from './view.ts';
 
-type Tab = 'overview' | 'deploys' | 'logs' | 'env' | 'compose' | 'settings';
+type Tab = 'overview' | 'deploys' | 'releases' | 'logs' | 'env' | 'compose' | 'settings';
 type Form = Record<string, string>;
-type Kind = 'image' | 'compose';
+type Kind = 'image' | 'compose' | 'static';
 
 const SAMPLE_COMPOSE = `services:
   app:
@@ -80,6 +82,9 @@ const NO_HEALTH = 'No health path. Healthy while the container stays up.';
 const MEM_HELP = 'Empty: no limit. Use m or g, like 512m or 1g.';
 const OWNER_HELP = 'Use 1000:1000 for images that run as the node user. Empty: owned by root.';
 const REGISTRY_HELP = 'Auto picks the login whose host matches the image.';
+const SPA_LABEL = 'Single-page app: serve /index.html for paths that are not files';
+const SPA_HELP = `Off: unknown paths get the site's 404.html with status 404, or a plain 404.`;
+const STATIC_CURL = 'tar -czf site.tar.gz -C dist .\ncurl -sS --fail-with-body --data-binary @site.tar.gz \\\n  -H "Content-Type: application/gzip" "$WEBHOOK_URL"';
 
 /** Dashboard, the New project page, project pages and the deploy view. */
 export function projectPages(deps: { config: Config; services: Services; view: View }): Hono<AppEnv> {
@@ -114,7 +119,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
     <div class="dropdown-menu">
       <a class="dropdown-item" href="${base(p)}">Overview</a>
       <a class="dropdown-item" href="${base(p)}/deploys">Deploys</a>
-      <a class="dropdown-item" href="${base(p)}/logs">Logs</a>
+      ${p.kind === 'static' ? html`<a class="dropdown-item" href="${base(p)}/releases">Releases</a>` : html`<a class="dropdown-item" href="${base(p)}/logs">Logs</a>`}
       <a class="dropdown-item" href="${base(p)}/settings">Settings</a>
       <div class="dropdown-sep"></div>
       <form method="post" action="${base(p)}/deploy"><button class="dropdown-item" type="submit">${icon('deploy', 16)}Deploy</button></form>
@@ -136,7 +141,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       nav: 'projects',
       crumbs: [{ label: 'Projects' }],
       body: html`
-        ${pageHeader('Projects', html`<span>Image and compose apps served behind Caddy${lastDeploy ? html` · last deploy ${ago(lastDeploy)}` : ''}</span>`,
+        ${pageHeader('Projects', html`<span>Image, compose and static apps served behind Caddy${lastDeploy ? html` · last deploy ${ago(lastDeploy)}` : ''}</span>`,
           linkButton('/projects/new', 'New project', { variant: 'primary', icon: 'plus' }))}
         ${hostPanel()}
         <div class="stack">
@@ -178,6 +183,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
   const KINDS: Array<[Kind, string, string]> = [
     ['image', 'Image', 'One container image from a registry, deployed by digest. CI pushes the image and posts the digest to the webhook.'],
     ['compose', 'Compose', 'A docker compose file with one routed service and any helpers (a database, a worker), checked against an allowlist.'],
+    ['static', 'Static', 'Plain files such as a built Vite site, served by Caddy with no container. Upload a .tar.gz here, or let CI post one to the webhook.'],
   ];
 
   /** The New project page: pick the kind, then one form per kind, in cards like Settings. */
@@ -201,7 +207,22 @@ export function projectPages(deps: { config: Config; services: Services; view: V
             ${field({ label: 'Hostname', name: 'hostname', id: id('hostname'), value: f.hostname, span: 8, error: e.hostname, placeholder: `e.g. <name>.${deps.config.baseDomain}`, help: 'Empty: the name on the base domain.' })}
           </div></div>
         </section>
-        ${k === 'image'
+        ${k === 'static'
+          ? html`<section class="card" aria-labelledby="${id('site-title')}">
+              <div class="card-head">
+                <h2 class="card-title" id="${id('site-title')}">Site</h2>
+                <p class="card-description">Caddy serves the files of the live release; there is no container, port or health check. You upload the site after creating the project.</p>
+              </div>
+              <div class="card-body">
+                ${checkbox(SPA_LABEL, 'spa', checked(f.spa))}
+                <p class="field-help">${SPA_HELP}</p>
+              </div>
+              <div class="card-footer">
+                <button class="btn btn-primary" type="submit">${icon('plus', 16)}Create project</button>
+                <a class="btn btn-ghost" href="/">Cancel</a>
+              </div>
+            </section>`
+          : k === 'image'
           ? html`<section class="card" aria-labelledby="${id('container-title')}">
               <div class="card-head">
                 <h2 class="card-title" id="${id('container-title')}">Container</h2>
@@ -228,7 +249,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
                 ${field({ label: 'Health path', name: 'healthPath', id: id('healthPath'), value: f.healthPath, span: 4, error: e.healthPath, placeholder: 'e.g. /health', help: HEALTH_HELP })}
               </div></div>
             </section>`}
-        <section class="card" aria-labelledby="${id('env-title')}">
+        ${k === 'static' ? '' : html`<section class="card" aria-labelledby="${id('env-title')}">
           <div class="card-head">
             <h2 class="card-title" id="${id('env-title')}">Env vars</h2>
             <p class="card-description">Optional. You can change them later on the Env tab.</p>
@@ -242,7 +263,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
             <a class="btn btn-ghost" href="/">Cancel</a>
             ${checkbox('Deploy right away', 'deploy', f.deploy === undefined || checked(f.deploy))}
           </div>
-        </section>
+        </section>`}
       </form>`;
     };
     return view.render(c, {
@@ -251,7 +272,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       status: creating.error ? 400 : 200,
       crumbs: [{ label: 'Projects', href: '/' }, { label: 'New project' }],
       body: html`
-        ${pageHeader('New project', 'Ship a container image or a compose file. Agents can create projects too, over MCP.')}
+        ${pageHeader('New project', 'Ship a container image, a compose file or a static site. Agents can create projects too, over MCP.')}
         <div class="kind-options" role="group" aria-label="What the app ships as">
           ${KINDS.map(([k, label, desc]) => html`<a class="kind-option" href="/projects/new?kind=${k}" data-kind-switch="${k}" aria-current="${k === kind ? 'true' : 'false'}">
             <span class="kind-option-radio" aria-hidden="true"></span>
@@ -260,16 +281,26 @@ export function projectPages(deps: { config: Config; services: Services; view: V
           </a>`)}
         </div>
         ${panel('image')}
-        ${panel('compose')}`,
+        ${panel('compose')}
+        ${panel('static')}`,
     });
   };
 
   app.get('/', (c) => dashboard(c));
-  app.get('/projects/new', (c) => newProject(c, { kind: c.req.query('kind') === 'compose' ? 'compose' : 'image', form: {} }));
+  const kindOf = (v: string | undefined): Kind => (v === 'compose' || v === 'static' ? v : 'image');
+  app.get('/projects/new', (c) => newProject(c, { kind: kindOf(c.req.query('kind')), form: {} }));
 
   app.post('/projects/new', async (c) => {
     const f = await readForm(c);
-    const kind: Kind = f.kind === 'compose' ? 'compose' : 'image';
+    const kind = kindOf(f.kind);
+    if (kind === 'static') {
+      try {
+        const project = s.projects.create(ctx(c), { kind, name: f.name?.trim(), hostname: opt(f.hostname), spa: checked(f.spa) });
+        return view.redirect(c, `${base(project)}/releases`, 'success', `Created ${project.name}. Upload the site to put it live.`);
+      } catch (err) {
+        return newProject(c, { kind, form: f, error: message(err), errors: fieldErrors(err) });
+      }
+    }
     try {
       const env = envInput(f);
       const common = { kind: f.kind, name: f.name?.trim(), hostname: opt(f.hostname) };
@@ -290,10 +321,13 @@ export function projectPages(deps: { config: Config; services: Services; view: V
 
   // Project pages
 
-  const TABS: Array<[Tab, string]> = [['overview', 'Overview'], ['deploys', 'Deploys'], ['logs', 'Logs'], ['env', 'Env'], ['compose', 'Compose'], ['settings', 'Settings']];
+  const TABS: Array<[Tab, string]> = [['overview', 'Overview'], ['deploys', 'Deploys'], ['releases', 'Releases'], ['logs', 'Logs'], ['env', 'Env'], ['compose', 'Compose'], ['settings', 'Settings']];
+  /** Static sites have no container (so no logs) and nothing reads env vars. */
+  const tabFor = (p: Project, t: Tab) =>
+    t === 'compose' ? p.kind === 'compose' : t === 'releases' ? p.kind === 'static' : t === 'logs' || t === 'env' ? p.kind !== 'static' : true;
 
   const shell = (c: Context<AppEnv>, p: Project, tab: Tab, body: Html, status?: 400) => {
-    const tabs = TABS.filter(([t]) => t !== 'compose' || p.kind === 'compose');
+    const tabs = TABS.filter(([t]) => tabFor(p, t));
     const label = tabs.find(([t]) => t === tab)![1];
     const busy = p.status === 'deploying';
     const idle = hasLiveVersion(p) ? undefined : 'Nothing is running yet. Deploy first.';
@@ -308,7 +342,10 @@ export function projectPages(deps: { config: Config; services: Services; view: V
             html`${p.name}<span${busy ? html` data-watch="/api/projects/${p.id}" data-watch-status="deploying"` : ''}>${statusBadge(p.status)}</span>`,
             html`${hostLink(p)}${tag(p.kind)}`,
             html`
-              ${postButton(`${base(p)}/deploy`, busy ? 'Deploying…' : 'Deploy', { variant: 'primary', icon: 'deploy' })}
+              ${postButton(`${base(p)}/deploy`, busy ? 'Deploying…' : 'Deploy', {
+                variant: 'primary', icon: 'deploy',
+                disabledReason: p.kind === 'static' && s.projects.listReleases(p.id).length === 0 ? 'Upload the site first, on the Releases tab.' : undefined,
+              })}
               ${p.status === 'stopped'
                 ? postButton(`${base(p)}/start`, 'Start', { variant: 'secondary' })
                 : html`${postButton(`${base(p)}/restart`, 'Restart', { variant: 'secondary', disabledReason: idle })}
@@ -329,6 +366,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
 
   app.get('/projects/:name', async (c) => {
     const p = projectByName(c);
+    if (p.kind === 'static') return staticOverview(c, p);
     const n = names(s);
     const drift = s.deploys.drift(p.id);
     let containers: Html;
@@ -414,6 +452,99 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       </section>`);
   });
 
+  const staticOverview = (c: Context<AppEnv>, p: Project) => {
+    const n = names(s);
+    const [last] = s.deploys.list(p.id, 1);
+    const releases = s.projects.listReleases(p.id);
+    const live = releases.find((r) => r.live);
+    const settings = `${base(p)}/settings`;
+    const item = (key: string, value: Html | string) => html`<div><dt>${key}</dt><dd>${value}</dd></div>`;
+    return shell(c, p, 'overview', html`
+      ${last?.status === 'failed' ? alert('danger', html`${last.failureReason ?? 'unknown reason'} · <a href="/deploys/${last.id}">deploy #${last.id}</a>`, 'Last deploy failed') : ''}
+      ${releases.length === 0
+        ? html`<div class="table-wrap">${emptyState('No site uploaded yet', 'Upload a .tar.gz of the built site with index.html at its top, or let CI post one to the webhook.',
+            linkButton(`${base(p)}/releases`, 'Upload the site', { variant: 'primary', size: 'sm', icon: 'deploy' }))}</div>`
+        : ''}
+      <section class="stack" aria-labelledby="details-title">
+        <h2 class="section-title" id="details-title">Details</h2>
+        <div class="card detail-groups">
+          <div class="detail-group">
+            <h3 class="detail-group-title">Version</h3>
+            <dl class="dl">
+              ${item('Live release', live ? html`${shortDigest(live.digest)}<span class="by">${live.fileCount} ${live.fileCount === 1 ? 'file' : 'files'} · ${formatBytes(live.sizeBytes)}</span>` : html`<span class="text-subtle">none</span>`)}
+              ${item('Releases kept', html`<a href="${base(p)}/releases">${releases.length}</a>`)}
+              ${item('Last deploy', last
+                ? html`<a class="mono" href="/deploys/${last.id}" title="deploy:${last.id}">#${last.id}</a>${statusBadge(last.status, { kind: 'deploy' })}<span class="by">${ago(last.createdAt)} by ${n.actor(last.actor, { trigger: last.trigger })}</span>`
+                : html`<span class="text-subtle">never</span>`)}
+              ${item('Created', html`${ago(p.createdAt)}<span class="by">by ${n.actor(p.createdBy)}</span>`)}
+            </dl>
+          </div>
+          <div class="detail-group">
+            <h3 class="detail-group-title">Serving</h3>
+            <dl class="dl">
+              ${item('Served by', 'Caddy, from disk (no container)')}
+              ${item('Unknown paths', p.static?.spa ? html`<span class="mono">/index.html</span> (single-page app)` : html`<span class="mono">404.html</span> with status 404, if the site has one`)}
+              ${item('Deploy webhook', p.hasWebhook
+                ? html`${statusBadge('configured', { label: 'Configured', tone: 'success' })}<a href="${settings}#webhook">Manage</a>`
+                : html`${statusBadge('none', { label: 'Not set', tone: 'neutral' })}<a href="${settings}#webhook">Create one</a>`)}
+            </dl>
+          </div>
+        </div>
+      </section>`);
+  };
+
+  // Static releases: upload a site archive, or put an earlier release live again.
+
+  app.get('/projects/:name/releases', (c) => {
+    const p = projectByName(c);
+    if (p.kind !== 'static') throw new AppError('not_found', `${p.name} is not a static project`);
+    const n = names(s);
+    const releases = s.projects.listReleases(p.id);
+    return shell(c, p, 'releases', html`
+      <form class="card" method="post" action="${base(p)}/releases" enctype="multipart/form-data" novalidate>
+        <div class="card-head">
+          <h2 class="card-title">Upload the site</h2>
+          <p class="card-description">A .tar.gz (or .tar) of the built site, with <code class="inline">${STATIC_INDEX}</code> at its top: <code class="inline">tar -czf site.tar.gz -C dist .</code> It becomes a new release and goes live.</p>
+        </div>
+        <div class="card-body">
+          <div class="field">
+            <label class="field-label" for="f-site">Site archive</label>
+            <input class="input" id="f-site" type="file" name="site" accept=".tar.gz,.tgz,.tar,application/gzip,application/x-tar" required />
+            <p class="field-help">Up to ${STATIC_UPLOAD_LIMIT_BYTES / 1024 / 1024} MiB. Only files and folders: links are refused.</p>
+          </div>
+        </div>
+        <div class="card-footer"><button class="btn btn-primary" type="submit">${icon('deploy', 16)}Upload &amp; deploy</button></div>
+      </form>
+      <h2 class="section-title">Releases</h2>
+      ${dataTable({
+        caption: 'Releases',
+        head: ['Release', 'Files', 'Size', 'Uploaded', ACTIONS],
+        body: html`<tbody>${releases.length === 0
+          ? emptyRow(5, emptyState('No releases yet', 'Upload the site above, or let CI post it to the webhook.'))
+          : releases.map((r) => html`<tr>
+            <td class="cell-nowrap">${shortDigest(r.digest)}${r.live ? html` ${tag('live')}` : ''}</td>
+            <td class="cell-num">${r.fileCount}</td>
+            <td class="cell-num">${formatBytes(r.sizeBytes)}</td>
+            <td class="cell-nowrap">${ago(r.createdAt)} <span class="by">by ${n.actor(r.createdBy)}</span></td>
+            <td class="cell-actions">${r.live ? '' : postButton(`${base(p)}/deploy`, 'Deploy', {
+              variant: 'secondary', size: 'sm', hidden: { digest: r.digest },
+              confirm: { title: 'Deploy this release?', body: `${p.hostname} switches to release ${r.digest.slice(7, 14)}.`, action: 'Deploy' },
+            })}</td>
+          </tr>`)}</tbody>`,
+      })}`);
+  });
+
+  app.post('/projects/:name/releases', async (c) => {
+    const p = projectByName(c);
+    return act(c, `${base(p)}/releases`, async () => {
+      const body = await c.req.parseBody();
+      const file = body.site;
+      if (!(file instanceof File) || file.size === 0) throw new AppError('validation', 'Choose a .tar.gz of the site to upload');
+      const files = readSiteArchive(Buffer.from(await file.arrayBuffer()));
+      return s.deploys.uploadSite(ctx(c), p.id, files, 'ui').deploy;
+    }, (d) => `/deploys/${(d as Deploy).id}`, 'Uploaded; the deploy is under way.');
+  });
+
   app.get('/projects/:name/deploys', (c) => {
     const p = projectByName(c);
     return shell(c, p, 'deploys', deployTable(s.deploys.list(p.id, 100), composeVersionNumbers(p), names(s)));
@@ -421,6 +552,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
 
   app.get('/projects/:name/logs', async (c) => {
     const p = projectByName(c);
+    if (p.kind === 'static') throw new AppError('not_found', `${p.name} is a static site: Caddy serves it without a container, so it has no logs`);
     const container = DeployEngine.routedContainer(p);
     const exists = await s.docker.inspectContainer(container).catch(() => null);
     return shell(c, p, 'logs', exists
@@ -439,6 +571,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
 
   app.get('/projects/:name/env', (c) => {
     const p = projectByName(c);
+    if (p.kind === 'static') throw new AppError('not_found', `${p.name} is a static site: nothing reads env vars at runtime, so bake configuration into the build`);
     const n = names(s);
     const env = s.env.list(p.id);
     return shell(c, p, 'env', html`
@@ -579,6 +712,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       healthPath: p.image?.healthPath ?? '',
       memLimit: p.image?.memLimit ?? '',
       dataOwner: p.image?.dataOwner ?? '',
+      spa: p.static?.spa ? 'on' : '',
     };
     const e = opts.errors ?? {};
     const drift = s.deploys.drift(p.id);
@@ -589,12 +723,12 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       <form class="card" method="post" action="${base(p)}/settings" novalidate aria-labelledby="project-title">
         <div class="card-head">
           <h2 class="card-title" id="project-title">Project</h2>
-          <p class="card-description">${p.kind === 'image' ? 'Where it runs, what it pulls, and how it is checked.' : html`Where it runs. The compose file, routed service and port change on the <a href="${base(p)}/compose">Compose</a> tab.`}</p>
+          <p class="card-description">${p.kind === 'image' ? 'Where it runs, what it pulls, and how it is checked.' : p.kind === 'static' ? 'Where it is served, and what unknown paths get.' : html`Where it runs. The compose file, routed service and port change on the <a href="${base(p)}/compose">Compose</a> tab.`}</p>
         </div>
         <div class="card-body">
           ${opts.error ? alert('danger', opts.error, 'Not saved') : ''}
           <div class="form-grid">
-            ${field({ label: 'Hostname', name: 'hostname', value: f.hostname, required: true, span: 4, error: e.hostname, help: 'Public route. Changes after the next deploy.' })}
+            ${field({ label: 'Hostname', name: 'hostname', value: f.hostname, required: true, span: 4, error: e.hostname, help: p.kind === 'static' ? 'Public route. Reaches Caddy within seconds.' : 'Public route. Changes after the next deploy.' })}
             ${p.kind === 'image'
               ? html`${field({ label: 'Image', name: 'imageRef', value: f.imageRef, required: true, span: 8, error: e.imageRef, help: 'Full image reference including tag.' })}
                 ${selectField({ label: 'Registry login', name: 'registryId', value: f.registryId, options: registryOptions(), span: 4, error: e.registryId, help: REGISTRY_HELP })}
@@ -604,13 +738,17 @@ export function projectPages(deps: { config: Config; services: Services; view: V
                 ${field({ label: 'Data owner (uid:gid)', name: 'dataOwner', value: f.dataOwner, span: 4, error: e.dataOwner, placeholder: 'e.g. 1000:1000', help: OWNER_HELP })}`
               : ''}
           </div>
+          ${p.kind === 'static' ? html`${checkbox(SPA_LABEL, 'spa', checked(f.spa))}<p class="field-help">${SPA_HELP}</p>` : ''}
         </div>
         <div class="card-footer">
           <button class="btn btn-primary" type="submit">Save</button>
-          <button class="btn btn-secondary" type="submit" name="deploy" value="1">Save &amp; deploy</button>
-          <span class="form-note">Saved changes take effect on the next deploy.</span>
+          ${p.kind === 'static'
+            ? html`<span class="form-note">Reaches Caddy within seconds once the site is live; no deploy needed.</span>`
+            : html`<button class="btn btn-secondary" type="submit" name="deploy" value="1">Save &amp; deploy</button>
+              <span class="form-note">Saved changes take effect on the next deploy.</span>`}
         </div>
       </form>
+      ${p.kind === 'static' ? staticWebhook(p, opts.webhookUrl) : ''}
       ${img
         ? html`<section class="card" id="webhook" aria-labelledby="webhook-title">
             <div class="card-body">
@@ -643,8 +781,10 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       })}>
         <div class="card-body">
           <h2 class="card-title" id="delete-title">Delete project</h2>
-          <p class="card-text">Stops the containers and removes the route, files and deploy history. <span class="mono">data/</span> and named volumes are kept unless you choose otherwise.</p>
-          ${checkbox(html`Also delete <span class="mono">data/</span> and named volumes`, 'deleteData', false, { danger: true })}
+          ${p.kind === 'static'
+            ? html`<p class="card-text">Removes the route, every release and the deploy history.</p>`
+            : html`<p class="card-text">Stops the containers and removes the route, files and deploy history. <span class="mono">data/</span> and named volumes are kept unless you choose otherwise.</p>
+              ${checkbox(html`Also delete <span class="mono">data/</span> and named volumes`, 'deleteData', false, { danger: true })}`}
           <div class="form-grid">
             ${field({ label: `Type ${p.name} to confirm`, labelHtml: html`Type <code class="inline">${p.name}</code> to confirm`, name: 'confirmName', required: true, span: 4, attrs: `autocomplete="off" spellcheck="false" data-confirm-name="${p.name}"` })}
           </div>
@@ -653,6 +793,26 @@ export function projectPages(deps: { config: Config; services: Services; view: V
       </form>`, opts.error ? 400 : undefined);
   };
 
+  const staticWebhook = (p: Project, webhookUrl?: string) => html`<section class="card" id="webhook" aria-labelledby="webhook-title">
+    <div class="card-body">
+      <h2 class="card-title" id="webhook-title">Deploy webhook ${p.hasWebhook ? statusBadge('configured', { label: 'Configured', tone: 'success' }) : statusBadge('none', { label: 'Not set', tone: 'neutral' })}</h2>
+      <p class="card-text">After CI builds the site, it posts the archive to the webhook URL, which stores it as a release and deploys it. Anyone holding the URL can replace the site, so keep it as a CI secret.</p>
+      ${webhookUrl ? shownOnce('Webhook URL', webhookUrl, 'Store it as a CI secret now; it cannot be shown again.') : ''}
+      <div>
+        <div class="code-head"><span class="label">CI step</span>${copyButton(STATIC_CURL, 'Copy CI step')}</div>
+        <pre class="code">${STATIC_CURL}</pre>
+        <p class="field-help">Example workflow: <span class="mono">examples/github-actions/deploy-static.yml</span></p>
+      </div>
+    </div>
+    <div class="card-footer">
+      ${postButton(`${base(p)}/webhook`, p.hasWebhook ? 'Rotate webhook URL…' : 'Create webhook URL', {
+        variant: 'secondary',
+        confirm: p.hasWebhook ? { title: 'Rotate the webhook URL?', body: 'The current URL stops working immediately. Update the CI secret with the new one, which is shown once.', action: 'Rotate' } : undefined,
+      })}
+      <span class="form-note">${p.hasWebhook ? 'The current URL stops working immediately. The new one is shown once.' : 'The URL is shown once, when it is created.'}</span>
+    </div>
+  </section>`;
+
   app.get('/projects/:name/settings', (c) => settingsPage(c, projectByName(c)));
 
   app.post('/projects/:name/settings', async (c) => {
@@ -660,7 +820,9 @@ export function projectPages(deps: { config: Config; services: Services; view: V
     const f = await readForm(c);
     let updated: Project;
     try {
-      const changes = p.kind === 'image'
+      const changes = p.kind === 'static'
+        ? { hostname: f.hostname?.trim(), spa: checked(f.spa) }
+        : p.kind === 'image'
         ? {
             hostname: f.hostname?.trim(), imageRef: f.imageRef?.trim(), containerPort: int(f.containerPort),
             registryId: int(f.registryId) ?? null, healthPath: optNull(f.healthPath), memLimit: optNull(f.memLimit),
@@ -671,6 +833,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
     } catch (err) {
       return settingsPage(c, p, { form: f, error: message(err), errors: fieldErrors(err) });
     }
+    if (updated.kind === 'static') return view.redirect(c, `${base(updated)}/settings`, 'success', 'Saved.');
     if (f.deploy !== '1') return view.redirect(c, `${base(updated)}/settings`, 'success', 'Saved. Deploy to apply it.');
     return act(c, `${base(updated)}/settings`, () => s.deploys.request(ctx(c), updated.id, {}, 'ui'),
       (d) => `/deploys/${(d as Deploy).id}`, 'Saved; the deploy is under way.');
@@ -694,7 +857,7 @@ export function projectPages(deps: { config: Config; services: Services; view: V
     }
     const deleteData = checked(f.deleteData);
     return act(c, `${base(p)}/settings`, () => s.deploys.removeProject(ctx(c), p.id, { deleteData }), '/',
-      `Deleted ${p.name}${deleteData ? ' and its data' : '; its data/ folder and volumes were kept'}.`);
+      p.kind === 'static' ? `Deleted ${p.name} and its releases.` : `Deleted ${p.name}${deleteData ? ' and its data' : '; its data/ folder and volumes were kept'}.`);
   });
 
   // Deploys and lifecycle
@@ -737,7 +900,9 @@ export function projectPages(deps: { config: Config; services: Services; view: V
         ${d.status === 'healthy' ? alert('success', html`${externalLink(view.appUrl(p.hostname), p.hostname)} is serving this version.`, 'Live') : ''}
         <section class="card card-pad">
           <dl class="props">
-            ${row('Version', p.kind === 'image'
+            ${row('Version', p.kind === 'static'
+              ? d.digest ? html`Release ${copyable(d.digest)}` : 'unknown'
+              : p.kind === 'image'
               ? d.digest ? copyable(d.digest) : 'latest for the tag'
               : version ? html`<a href="${base(p)}/compose/${version}">Compose version ${version}</a>` : 'unknown')}
             ${row('Queued', ago(d.createdAt))}
@@ -783,8 +948,10 @@ export function lineClass(stream: string, line: string): string {
 
 /** Whether a version has ever gone live, so there is something to restart or stop. */
 function hasLiveVersion(p: Project): boolean {
+  if (p.kind === 'static') return Boolean(p.static?.currentRelease);
   return p.kind === 'image' ? Boolean(p.image?.currentDigest) : p.deployedComposeVersion !== null;
 }
+
 
 /**
  * "…/vibes/app:latest" or "…/library/hello@e2e9fc0": the last two path
@@ -811,6 +978,7 @@ function deployRef(d: Deploy): Html {
 /** The tag and a 7-character digest for an image; the compose version for compose. */
 function liveVersion(p: Project): Html {
   if (p.kind === 'image') return imageVersion(p.image?.imageRef, p.image?.currentDigest);
+  if (p.kind === 'static') return p.static?.currentRelease ? html`<span class="version">${tag('release')}${shortDigest(p.static.currentRelease)}</span>` : html`<span class="text-subtle">none</span>`;
   return p.deployedComposeVersion === null ? html`<span class="text-subtle">none</span>` : html`Compose v${p.deployedComposeVersion}`;
 }
 

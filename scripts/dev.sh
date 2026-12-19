@@ -22,7 +22,7 @@ if ! grep -qE '^MASTER_KEY=.+' .env; then
 fi
 
 export STACK_ROOT="$PWD/.dev/stack"
-mkdir -p "$STACK_ROOT"
+mkdir -p "$STACK_ROOT" "$STACK_ROOT/_static"
 
 docker network inspect web >/dev/null 2>&1 || docker network create web >/dev/null
 docker network inspect caddy-admin >/dev/null 2>&1 \

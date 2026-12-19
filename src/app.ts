@@ -7,7 +7,8 @@ import { AppError } from './errors.ts';
 import { apiRoutes } from './http/api.ts';
 import { type AppEnv, authenticate, clientIp } from './http/auth.ts';
 import { authRoutes } from './http/auth-routes.ts';
-import { hookRoutes, WEBHOOK_BODY_LIMIT_BYTES } from './http/hooks.ts';
+import { HOOKS_BODY_LIMIT_BYTES, hookRoutes } from './http/hooks.ts';
+import { STATIC_UPLOAD_LIMIT_BYTES } from './deploy/static-site.ts';
 import { mcpRoute } from './mcp/route.ts';
 import type { Services } from './services/index.ts';
 import { isUiPath, uiError, uiRoutes } from './ui/index.ts';
@@ -19,6 +20,9 @@ export type AppDeps = {
   /** A fake for tests; by default built from `config.oidc`, or null when login isn't configured. */
   oidc?: OidcClient | null;
 };
+
+/** The API route that takes a static site archive, and so a larger body. */
+const isUpload = (method: string, path: string) => method === 'POST' && /^\/api\/projects\/[^/]+\/releases$/.test(path);
 
 const tooLarge = () => {
   throw new AppError('validation', 'The request body is too large');
@@ -49,8 +53,11 @@ export function createApp({ config, db, services, oidc }: AppDeps): Hono<AppEnv>
     return auth(c, next);
   });
 
-  app.use('/hooks/*', bodyLimit({ maxSize: WEBHOOK_BODY_LIMIT_BYTES, onError: tooLarge }));
-  app.use('/api/*', bodyLimit({ maxSize: 1024 * 1024, onError: tooLarge }));
+  // Each webhook route sets its own lower limit for JSON; site archives can be this large.
+  app.use('/hooks/*', bodyLimit({ maxSize: HOOKS_BODY_LIMIT_BYTES, onError: tooLarge }));
+  const apiLimit = bodyLimit({ maxSize: 1024 * 1024, onError: tooLarge });
+  const uploadLimit = bodyLimit({ maxSize: STATIC_UPLOAD_LIMIT_BYTES, onError: tooLarge });
+  app.use('/api/*', (c, next) => (isUpload(c.req.method, c.req.path) ? uploadLimit(c, next) : apiLimit(c, next)));
   app.use('/mcp', bodyLimit({ maxSize: 1024 * 1024, onError: tooLarge }));
   app.all('/mcp', mcpRoute(services, { publicUrl: config.publicUrl, baseDomain: config.baseDomain }));
   app.route('/hooks', hookRoutes({ services }));

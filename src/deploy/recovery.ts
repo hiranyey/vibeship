@@ -9,10 +9,11 @@ type Interrupted = {
   id: number;
   project_id: number;
   name: string;
-  kind: 'image' | 'compose';
+  kind: 'image' | 'compose' | 'static';
   image_ref: string | null;
   current_digest: string | null;
   current_compose_version_id: number | null;
+  current_release: string | null;
 };
 
 const NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
@@ -31,10 +32,11 @@ export async function recoverInterruptedDeploys(deps: {
 }): Promise<void> {
   const { db, docker, audit, files } = deps;
   const interrupted = db.all<Interrupted>(
-    `SELECT d.id, d.project_id, p.name, p.kind, i.image_ref, i.current_digest, p.current_compose_version_id
+    `SELECT d.id, d.project_id, p.name, p.kind, i.image_ref, i.current_digest, p.current_compose_version_id, s.current_release
      FROM deploys d
      JOIN projects p ON p.id = d.project_id
      LEFT JOIN image_sources i ON i.project_id = p.id
+     LEFT JOIN static_sources s ON s.project_id = p.id
      WHERE d.status = 'running'
      ORDER BY d.id`,
   );
@@ -51,7 +53,10 @@ export async function recoverInterruptedDeploys(deps: {
     // Serving correctly means the container runs the last healthy image and isn't crashing.
     // A compose project's services can't be checked that precisely, so it is always redeployed.
     let serving = false;
-    if (d.kind === 'image' && d.current_digest && d.image_ref) {
+    if (d.kind === 'static') {
+      // Nothing runs: the route sync serves the live release from the database.
+      serving = d.current_release !== null;
+    } else if (d.kind === 'image' && d.current_digest && d.image_ref) {
       const state = await docker.inspectContainer(d.name).catch(() => null);
       serving = state?.status === 'running' && state.health !== 'unhealthy' && state.image === pinned(d.image_ref, d.current_digest);
     }
@@ -69,6 +74,9 @@ export async function recoverInterruptedDeploys(deps: {
         deploy: lastInsertRowid,
         ...(d.kind === 'image' ? { digest: d.current_digest } : { composeVersionId: d.current_compose_version_id }),
       });
+    } else if (d.kind === 'static') {
+      db.run(`UPDATE projects SET status = 'failed' WHERE id = ?`, d.project_id);
+      audit.record(systemContext, 'deploy.recovery_stopped', `project:${d.project_id}`, { project: d.name });
     } else {
       // An interrupted first deploy: there is nothing healthy to go back to.
       await docker.composeDown({ project: d.name, dir: files.dir(d.name) }, () => {}).catch(() => {});

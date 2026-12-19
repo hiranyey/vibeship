@@ -1,5 +1,6 @@
 import { type Context, Hono, type MiddlewareHandler } from 'hono';
 import { bodyLimit } from 'hono/body-limit';
+import { STATIC_UPLOAD_LIMIT_BYTES } from '../deploy/static-site.ts';
 import type { Config } from '../config.ts';
 import { AppError } from '../errors.ts';
 import type { AppEnv } from '../http/auth.ts';
@@ -77,7 +78,15 @@ export function uiRoutes(deps: { config: Config; services: Services }): { app: H
       throw new AppError('validation', 'The form is too large');
     },
   });
-  for (const path of UI_PATHS) app.use(path, guard, limit);
+  // The site upload form posts an archive, so it gets the static upload limit.
+  const uploadLimit = bodyLimit({
+    maxSize: STATIC_UPLOAD_LIMIT_BYTES + 64 * 1024,
+    onError: () => {
+      throw new AppError('validation', `The upload is larger than ${STATIC_UPLOAD_LIMIT_BYTES / 1024 / 1024} MiB`);
+    },
+  });
+  const isUpload = (c: Context) => c.req.method === 'POST' && /^\/projects\/[^/]+\/releases$/.test(c.req.path);
+  for (const path of UI_PATHS) app.use(path, guard, (c, next) => (isUpload(c) ? uploadLimit(c, next) : limit(c, next)));
 
   app.route('/', projectPages({ ...deps, view }));
   app.route('/', adminPages({ services: deps.services, view }));

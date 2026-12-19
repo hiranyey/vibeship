@@ -20,3 +20,19 @@ export const DATA_OWNER_LABEL = 'dev.vibeship.data-owner';
 
 /** Where an image project's container sees `data/`. */
 export const IMAGE_DATA_MOUNT = '/data';
+
+/**
+ * Static projects' releases live in `<STACK_ROOT>/_static/<project>/<hex>/`,
+ * apart from the project folders, so Caddy can mount this tree alone and
+ * never sees an `.env`. Project names start with a letter, so none clashes.
+ */
+export const STATIC_DIR = '_static';
+
+/** Where Caddy's container mounts `<STACK_ROOT>/_static`, read-only. */
+export const CADDY_STATIC_ROOT = '/srv/static';
+
+/** Every static release must have this at its top. */
+export const STATIC_INDEX = 'index.html';
+
+/** Served with status 404 for unknown paths, if a release has it and is not a single-page app. */
+export const STATIC_NOT_FOUND_PAGE = '404.html';

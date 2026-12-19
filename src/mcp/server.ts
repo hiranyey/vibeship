@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { DeployEngine } from '../deploy/engine.ts';
+import { siteFromFiles } from '../deploy/static-site.ts';
 import { AppError } from '../errors.ts';
 import type { Principal } from '../http/auth.ts';
 import type { TokenScope } from '../schemas.ts';
@@ -74,7 +75,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
     kind: p.kind,
     hostname: p.hostname,
     status: p.status,
-    liveVersion: p.kind === 'image' ? p.image?.currentDigest ?? null : p.deployedComposeVersion,
+    liveVersion: p.kind === 'image' ? p.image?.currentDigest ?? null : p.kind === 'static' ? p.static?.currentRelease ?? null : p.deployedComposeVersion,
   })));
 
   tool('get_project', 'read', {
@@ -145,6 +146,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
     annotations: read,
   }, async ({ project: ref, service, tail }) => {
     const p = find(ref);
+    if (p.kind === 'static') throw new AppError('not_found', `${p.name} is a static site, served by Caddy without a container, so it has no logs`);
     let container = DeployEngine.routedContainer(p);
     if (service && p.kind === 'compose' && service !== p.compose?.routedService && service !== p.name) {
       container = `${p.name}-${service}-1`;
@@ -155,11 +157,17 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
     return { container, lines };
   });
 
+  tool('list_releases', 'read', {
+    description: 'A static project\'s uploaded releases still on disk, newest first: digest, file count, size, who uploaded it and when, and which one is live. Deploy an earlier one with deploy { digest } to go back.',
+    inputSchema: { project },
+    annotations: read,
+  }, ({ project: ref }) => s.projects.listReleases(find(ref).id));
+
   tool('get_deploy_guide', 'read', {
     description: 'How to ship an app to Vibeship, as markdown: image and registry conventions, persistent data, env vars and secrets, networking, health checks and rollback, the compose allowlist, a complete GitHub Actions workflow for the webhook, and troubleshooting with the exact error messages. Without a project it is the general guide (optionally for one kind); with a project it fills in that project\'s real values (image, hostname, port, health path, data mount, env key names, whether a webhook exists, last deploy). It never contains secret values, webhook URLs or tokens. Read it before creating or shipping a project.',
     inputSchema: {
       project: project.optional(),
-      kind: z.enum(['image', 'compose']).optional().describe('Only the parts for this kind of project; ignored when project is given'),
+      kind: z.enum(['image', 'compose', 'static']).optional().describe('Only the parts for this kind of project; ignored when project is given'),
     },
     annotations: read,
   }, ({ project: ref, kind }) => renderDeployGuide({
@@ -181,7 +189,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
     description: 'Walks through shipping a new app in the right order: read the guide, create_project, set_env, rotate_webhook, the first CI push, then verify.',
     argsSchema: {
       project: z.string().describe('The new project\'s name: a lowercase slug'),
-      kind: z.enum(['image', 'compose']).optional().describe('Default image'),
+      kind: z.enum(['image', 'compose', 'static']).optional().describe('Default image'),
     },
   }, ({ project: name, kind }) => ({
     messages: [{ role: 'user', content: { type: 'text', text: shipNewAppPrompt(name, kind ?? 'image', baseDomain) } }],
@@ -190,9 +198,9 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   // Deploy
 
   tool('create_project', 'deploy', {
-    description: 'Creates an image or compose project. Image projects need imageRef (without a digest) and containerPort; compose projects need composeYaml, routedService (the service to route to) and port. The hostname defaults to <name>.<base domain>. Nothing runs until you deploy.',
+    description: 'Creates an image, compose or static project. Image projects need imageRef (without a digest) and containerPort; compose projects need composeYaml, routedService (the service to route to) and port; static projects (plain HTML, CSS and JS, served by Caddy with no container) need nothing more, and take spa: true for a single-page app. The hostname defaults to <name>.<base domain>. Nothing runs until you deploy, or for static projects until you upload_site.',
     inputSchema: {
-      kind: z.enum(['image', 'compose']),
+      kind: z.enum(['image', 'compose', 'static']),
       name: z.string().describe('Lowercase slug: letters, digits and hyphens, starting with a letter'),
       hostname: z.string().optional(),
       imageRef: z.string().optional().describe('Image projects: e.g. registry.example.com/library/app:latest'),
@@ -205,12 +213,13 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
       routedService: z.string().optional().describe('Compose projects: the service Caddy routes to'),
       port: z.number().int().optional().describe('Compose projects: the routed service\'s port'),
       note: z.string().optional(),
+      spa: z.boolean().optional().describe('Static projects: true serves /index.html for paths that are not files (client-side routing); default false serves 404.html with status 404, if the site has one'),
     },
     annotations: write,
   }, (args) => s.projects.create(ctx, defined(args)));
 
   tool('update_project', 'deploy', {
-    description: 'Changes a project\'s hostname, or an image project\'s image, port, health path, registry, memory limit or data owner. Takes effect on the next deploy (a hostname change once deployed). Compose files change with update_compose.',
+    description: 'Changes a project\'s hostname, an image project\'s image, port, health path, registry, memory limit or data owner, or a static project\'s spa setting. Takes effect on the next deploy (a hostname or spa change within seconds once deployed). Compose files change with update_compose.',
     inputSchema: {
       project,
       hostname: z.string().optional(),
@@ -220,9 +229,27 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
       healthPath: z.string().nullable().optional(),
       memLimit: z.string().nullable().optional(),
       dataOwner: z.string().nullable().optional().describe('Image projects: "<uid>:<gid>" that owns /data, e.g. "1000:1000", or null for root. Applied on the next deploy'),
+      spa: z.boolean().optional().describe('Static projects: serve /index.html for unknown paths'),
     },
     annotations: write,
   }, ({ project: ref, ...changes }) => s.projects.update(ctx, find(ref).id, defined(changes)));
+
+  tool('upload_site', 'deploy', {
+    description: 'Uploads a static project\'s files as a new release and deploys it: no image, container or CI needed. Send every file of the site, with index.html at the top; paths are relative, like "index.html" or "assets/app.js". Text files go as they are; binary files (images, fonts) as base64 with encoding "base64". The whole request is limited to 1 MiB, so for larger sites use the webhook with a .tar.gz instead (see get_deploy_guide). Returns the release and the deploy id; follow it with get_deploy_logs.',
+    inputSchema: {
+      project,
+      files: z.array(z.object({
+        path: z.string().min(1).describe('Relative path, e.g. index.html or css/site.css'),
+        content: z.string().describe('The file\'s content: text, or base64 with encoding "base64"'),
+        encoding: z.enum(['utf8', 'base64']).optional().describe('Default utf8'),
+      })).min(1),
+    },
+    annotations: write,
+  }, ({ project: ref, files }) => {
+    const p = find(ref);
+    const { release, deploy } = s.deploys.uploadSite(ctx, p.id, siteFromFiles(files), 'mcp');
+    return { release, deployId: deploy.id, status: deploy.status, next: `Call get_deploy_logs with deployId ${deploy.id} until it is healthy or failed.` };
+  });
 
   tool('update_compose', 'deploy', {
     description: 'Saves a new numbered version of a compose project\'s file, checked against the allowlist. It goes live when you deploy.',
@@ -248,10 +275,10 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref, set, unset }) => s.env.set(ctx, find(ref).id, defined({ set, unset })));
 
   tool('deploy', 'deploy', {
-    description: 'Queues a deploy and returns its id at once. Image projects deploy the latest image for their tag, or a given digest; compose projects deploy their latest version, or a given composeVersion. Follow progress with get_deploy_logs.',
+    description: 'Queues a deploy and returns its id at once. Image projects deploy the latest image for their tag, or a given digest; compose projects deploy their latest version, or a given composeVersion; static projects deploy their newest uploaded release, or a given release digest (from list_releases). Follow progress with get_deploy_logs.',
     inputSchema: {
       project,
-      digest: z.string().optional().describe('Image projects: sha256:…'),
+      digest: z.string().optional().describe('Image projects: an image digest, sha256:…. Static projects: a release digest'),
       composeVersion: z.number().int().optional().describe('Compose projects: a saved version number'),
     },
     annotations: write,
@@ -285,7 +312,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   });
 
   tool('rotate_webhook', 'admin', {
-    description: 'Creates the deploy webhook URL for an image project, or replaces the existing one (the old URL stops working at once). CI posts {"digest": "sha256:..."} to it after pushing the image. The URL is returned only this once; store it as a CI secret.',
+    description: 'Creates the deploy webhook URL for an image or static project, or replaces the existing one (the old URL stops working at once). For an image project, CI posts {"digest": "sha256:..."} to it after pushing the image; for a static project, CI posts the built site as a .tar.gz body. The URL is returned only this once; store it as a CI secret.',
     inputSchema: { project },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
   }, ({ project: ref }) => {

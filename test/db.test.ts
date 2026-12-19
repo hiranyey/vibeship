@@ -60,11 +60,12 @@ test('the database is usable again after a rollback', () => {
 
 test('migrate creates every table and seeds settings', () => {
   const db = new Db(':memory:');
-  assert.deepEqual(migrate(db), [1, 2, 3, 4]);
+  assert.deepEqual(migrate(db), [1, 2, 3, 4, 5]);
   const tables = db.all<{ name: string }>(`SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name`).map((r) => r.name);
   for (const t of [
     'api_tokens', 'audit_log', 'compose_versions', 'deploy_logs', 'deploys', 'env_vars', 'image_sources',
-    'projects', 'registries', 'rendered_files', 'routes', 'schema_migrations', 'sessions', 'settings', 'users',
+    'projects', 'registries', 'rendered_files', 'routes', 'schema_migrations', 'sessions', 'settings', 'static_releases',
+    'static_sources', 'users',
   ]) {
     assert.ok(tables.includes(t), `missing table ${t}`);
   }
@@ -128,7 +129,7 @@ test('migration 4 adds image_sources.data_owner as NULL for existing projects', 
   db.run(`INSERT INTO projects (id, name, kind, hostname, created_by) VALUES (1, 'old', 'image', 'old.localhost', 'system')`);
   db.run(`INSERT INTO image_sources (project_id, image_ref, container_port) VALUES (1, 'nginx:1.29', 80)`);
 
-  assert.deepEqual(migrate(db, dir), [4]);
+  assert.deepEqual(migrate(db, dir), [4, 5]);
   assert.deepEqual({ ...db.get<object>('SELECT image_ref, data_owner FROM image_sources WHERE project_id = 1') }, { image_ref: 'nginx:1.29', data_owner: null });
   rmSync(upTo3, { recursive: true, force: true });
 });

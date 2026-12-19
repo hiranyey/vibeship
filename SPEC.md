@@ -34,6 +34,7 @@ Goals:
 
 - Deploy RepoFlow images built by GitHub Actions, triggered by a webhook.
 - Create and edit docker compose projects in the UI for things not in GitHub or RepoFlow.
+- Serve static sites (plain files, such as a built Vite site) straight from Caddy, with no image, registry or container.
 - Give every project its own folder, container, hostname and Caddy route automatically.
 - Keep infrastructure simple: a few seconds of downtime during a deploy is accepted, but a broken version never stays live.
 - Let any agent list, create, deploy and debug projects through MCP.
@@ -61,6 +62,7 @@ One Node process serves the UI, the HTTP API, the webhook receiver and the MCP e
 | `/opt/stack/caddy/` | `compose.yaml`, `Caddyfile`, `data/`, `config/`, Cloudflare origin certs |
 | `/opt/stack/vibeship/` | `compose.yaml`, `.env` (mode 600, holds `MASTER_KEY`), `data/vibeship.db` |
 | `/opt/stack/<project>/` | `compose.yaml`, `.env`, `data/`, all generated from the database |
+| `/opt/stack/_static/<project>/<release>/` | A static project's releases, each a complete folder written once; Caddy mounts `/opt/stack/_static` read-only at `/srv/static` |
 
 Two external Docker networks exist:
 
@@ -73,13 +75,15 @@ Each project's routed container joins `web` with the network alias `<project>`, 
 
 ## Project types
 
-| | Image project | Compose project |
-|---|---|---|
-| Source | RepoFlow image ref, e.g. `.../library/server:latest` | Compose YAML written in the UI or via MCP |
-| Trigger | Webhook, deploy button, MCP `deploy` | Save and deploy, MCP `deploy` |
-| Version | Image digest | Numbered `compose_versions` row |
-| Compose file | Generated from a template | User YAML, validated and patched |
-| Route | Hostname plus container port | Hostname plus service and port |
+| | Image project | Compose project | Static project |
+|---|---|---|---|
+| Source | RepoFlow image ref, e.g. `.../library/server:latest` | Compose YAML written in the UI or via MCP | A tar or tar.gz of the built site, or files sent over MCP |
+| Trigger | Webhook, deploy button, MCP `deploy` | Save and deploy, MCP `deploy` | Webhook with the archive, upload in the UI or API, MCP `upload_site`; `deploy` puts a kept release back |
+| Version | Image digest | Numbered `compose_versions` row | Release digest: a hash of every path and its content |
+| Compose file | Generated from a template | User YAML, validated and patched | None: no container |
+| Route | Hostname plus container port | Hostname plus service and port | Hostname plus the release folder, served by Caddy's `file_server` |
+
+**Static projects** cost nothing while idle: Caddy serves the live release's files from disk. An upload is checked before anything is written: only regular files and folders (links, devices and FIFOs are refused, so nothing in a release can point outside it), relative paths without `..`, `index.html` at the top, at most 10,000 files and 200 MiB unpacked (50 MiB compressed). The archive is parsed by Vibeship itself, never by `tar`. The release is written to a fresh folder and renamed into place, so a release folder is always complete, and the deploy then switches the route to it in one Caddy change; a visitor gets the old site or the new one, never a mix. The newest 10 releases are kept (plus the live one and any a queued deploy needs) for going back with `deploy { digest }`. A path that is a file is served; a folder serves its `index.html`; anything else gets `/index.html` with 200 if the project is a single-page app (`spa`), or the site's own `404.html` with status 404, or a plain 404. Responses carry `Cache-Control: no-cache` and `X-Content-Type-Options: nosniff`, so a new release shows at once and unchanged files cost a 304. Static projects have no env vars, logs or data folder; `stop` drops the route and `start` restores it.
 
 For compose projects Vibeship checks the YAML against an allowlist when it is saved, then at deploy writes it out again from the parsed value (never the user's text), forces the project name, and attaches the routed service to `web` with the `<project>` alias; `docker compose config` checks the result before anything starts. The routed service is renamed to the project name in the written file, keeping its own name as an alias on the project's own networks, so whatever it is called it can't shadow Caddy, Vibeship or another project on `web`. Validation is an allowlist, not a denylist, because Vibeship holds the Docker socket and a permissive compose file amounts to root on the host:
 
@@ -90,6 +94,8 @@ For compose projects Vibeship checks the YAML against an allowlist when it is sa
 - Anything else is rejected with the offending key named, including `privileged`, `network_mode`, `pid`, `ipc`, `cap_add`, `devices`, `security_opt`, `userns_mode`, `build` and `extends`.
 
 ## Deploy flow
+
+Static projects skip steps 2 to 5: their deploy checks that the release is on disk with its `index.html`, then routes to its folder. A failure changes nothing.
 
 1. **Trigger**: a POST to the project's webhook URL with the image digest, or a UI or MCP call. A deploy row is created as queued.
 2. **Pull**: pull the image by digest from RepoFlow with a read-only token. Compose projects run `docker compose pull`.
@@ -130,15 +136,17 @@ Caddy runs as its own container with its admin API listening on port 2019 only o
 | `get_deploy_logs` | read | Log lines for one deploy |
 | `get_container_logs` | read | Tail of a container's logs |
 | `list_registries` | read | Registry logins (no tokens), for picking `registryId` |
+| `list_releases` | read | A static project's kept releases, newest first, and which is live |
 | `get_deploy_guide` | read | How to ship an app, as markdown: image and registry, data, env, networking, health checks, the compose allowlist, a CI workflow, troubleshooting; with `project`, filled in with that project's values (never secrets or webhook URLs) |
-| `create_project` | deploy | New image or compose project with hostname; image projects can set `dataOwner` |
-| `update_project` | deploy | Change the hostname, or an image project's image, port, health path, registry, memory limit or `dataOwner` (`null` clears it) |
+| `create_project` | deploy | New image, compose or static project with hostname; image projects can set `dataOwner`, static ones `spa` |
+| `update_project` | deploy | Change the hostname, an image project's image, port, health path, registry, memory limit or `dataOwner` (`null` clears it), or a static project's `spa` |
+| `upload_site` | deploy | Send a static project's files (text, or base64 for binaries) as a new release and deploy it; for small sites, as the MCP request is limited to 1 MiB |
 | `update_compose` | deploy | Save a new compose version |
 | `set_env` | deploy | Set or unset env vars and secrets |
-| `deploy` | deploy | Deploy latest, a digest or a compose version; returns a deploy id |
+| `deploy` | deploy | Deploy latest, a digest, a compose version or a static release; returns a deploy id |
 | `restart`, `stop`, `start` | deploy | Container lifecycle |
 | `delete_project` | admin | Remove containers, route and rows; keeps `data/` unless asked |
-| `rotate_webhook` | admin | Create or replace an image project's webhook URL, returned once |
+| `rotate_webhook` | admin | Create or replace an image or static project's webhook URL, returned once |
 
 Every token also gets the resource `vibeship://guide` (the general deploy guide) and the prompt `ship_new_app` (the setup order for a new app: guide, `create_project`, `set_env`, `rotate_webhook`, first CI push, verify). The server's `instructions` on initialize summarise the contract and point to `get_deploy_guide`. The guide is generated from the constants the deploy code uses (`src/deploy/layout.ts`, the compose allowlist, the health check timings, the settings), and `test/guide.test.ts` checks it against the code's behaviour.
 
@@ -153,11 +161,12 @@ The endpoint uses `@modelcontextprotocol/sdk` over Streamable HTTP at `https://v
 | `PUT /api/projects/:id/env` | Replace env vars |
 | `GET\|POST /api/projects/:id/compose` | List compose versions, or save a new one |
 | `POST /api/projects/:id/deploy` | Start a deploy |
+| `GET\|POST /api/projects/:id/releases` | A static project's releases, or upload one (the archive is the body, up to 50 MiB) and deploy it |
 | `GET /api/projects/:id/status`, `POST /api/projects/:id/{stop,start,restart}` | Live container state and lifecycle |
 | `GET /api/deploys/:id/logs` | Deploy logs, streamed with server-sent events |
 | `GET /api/projects/:id/logs` | Container logs, streamed |
 | `POST /api/projects/:id/webhook` | Generate or rotate the project's webhook URL (shown once) |
-| `POST /hooks/deploy/:token` | Per-project webhook from GitHub Actions |
+| `POST /hooks/deploy/:token` | Per-project webhook from GitHub Actions: an image digest as JSON, or a static project's archive as the body |
 | `/auth/login`, `/auth/callback`, `/auth/logout` | OIDC flow |
 | `/api/tokens` | Create, list and revoke API tokens |
 
@@ -181,14 +190,16 @@ Request bodies are validated with Zod schemas shared by the API and the MCP tool
 | `audit_log` | id, actor_type, user_id, token_id, action, target, details (JSON), ip, ts |
 | `settings` | key, value: health timeout (the base domain comes from `BASE_DOMAIN`) |
 | `rendered_files` | project_id, path, sha256, written_at: what Vibeship last wrote, to detect hand edits |
+| `static_sources` | project_id, spa, current_release |
+| `static_releases` | project_id, digest, file_count, size_bytes, created_by, created_at: the releases still on disk |
 
 Access goes through `DatabaseSync` from `node:sqlite` with hand-written SQL and prepared statements. WAL mode is on, numbered `.sql` migrations run on boot, and live container state is never stored; the UI reads it from Docker.
 
 ## Web UI
 
 - Dashboard: every project with status, hostname, current version and last deploy.
-- Project page with tabs for overview, deploys, logs, env, compose (with a YAML editor and version history) and settings.
-- New project wizard: pick image or compose, set name, hostname, port and env.
+- Project page with tabs for overview, deploys, logs, env, compose (with a YAML editor and version history), releases (static projects: upload and go back) and settings.
+- New project wizard: pick image, compose or static, set name, hostname, port and env.
 - Deploy view with live streamed logs.
 - Settings for registries, API tokens and the audit log.
 
@@ -240,6 +251,7 @@ The whole stack runs on a laptop with Docker Desktop or OrbStack. Nothing in the
    - `probe` cannot reach `caddy:2019`.
    - Both `compose-two-apps` projects route correctly through their `<project>` aliases.
    - A rotated webhook URL returns 404 for the old token.
+   - A static site uploaded over the API is served by Caddy from disk at `it-static.localhost:8080`, with no container, and stop drops it.
 3. **MCP**: the integration suite drives `/mcp` with the SDK client using a deploy-scope token. To poke at it by hand, point MCP Inspector (`npx @modelcontextprotocol/inspector`) at `http://vibeship.localhost:8080/mcp`, or run `claude mcp add --transport http vibeship-dev http://vibeship.localhost:8080/mcp --header "Authorization: Bearer <token>"`.
 4. **Bootstrap**: `bootstrap.sh` is tested on a throwaway Debian VM (OrbStack, Lima or Multipass), checking that it is idempotent when run twice and that only 22 and 443 are open afterwards.
 
@@ -248,7 +260,7 @@ The whole stack runs on a laptop with Docker Desktop or OrbStack. Nothing in the
 **In the MVP**
 
 - Clerk login, single admin (with an `ADMIN_EMAILS` check)
-- Image and compose projects
+- Image, compose and static projects
 - Generated folders and Caddy routes
 - Encrypted env vars
 - Webhook and manual deploys

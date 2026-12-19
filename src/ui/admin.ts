@@ -543,7 +543,7 @@ function auditActor(e: AuditEntry, n: Names): Html {
 const str = (v: unknown): string => (typeof v === 'string' ? v : v === undefined || v === null ? '' : JSON.stringify(v));
 const list = (v: unknown): string => (Array.isArray(v) && v.length > 0 ? v.map(str).join(', ') : '');
 const COLUMN_NAMES: Record<string, string> = {
-  hostname: 'hostname', image_ref: 'image', container_port: 'port', registry_id: 'registry', health_path: 'health path', mem_limit: 'memory limit', data_owner: 'data owner',
+  hostname: 'hostname', image_ref: 'image', container_port: 'port', registry_id: 'registry', health_path: 'health path', mem_limit: 'memory limit', data_owner: 'data owner', spa: 'single-page app',
 };
 
 /**
@@ -565,6 +565,7 @@ function auditEvent(e: AuditEntry, n: Names): { text: Html; sub?: Html | string 
     case 'project.start': return { text: html`Started ${target}` };
     case 'project.restart': return { text: html`Restarted ${target}` };
     case 'compose.version': return { text: html`Saved compose version ${str(d.version)} of ${target}`, sub: d.note ? `“${str(d.note)}”` : undefined };
+    case 'release.upload': return { text: html`Uploaded a release of ${target}`, sub: html`${shortDigest(str(d.digest), { copy: false })} · ${str(d.files)} ${d.files === 1 ? 'file' : 'files'}` };
     case 'webhook.create': return { text: html`Created the deploy webhook of ${target}` };
     case 'webhook.rotate': return { text: html`Rotated the deploy webhook of ${target}` };
     case 'deploy.request': {

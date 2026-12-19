@@ -52,7 +52,7 @@ export class EnvService {
   set(ctx: RequestContext, projectId: number, rawInput: unknown): EnvEntry[] {
     const input = parseInput(SetEnvInput, rawInput);
     this.#db.transaction(() => {
-      this.#checkProject(projectId);
+      this.#checkWritable(projectId);
       for (const [key, { value, secret }] of Object.entries(input.set)) {
         this.#upsert(ctx, projectId, key, value, secret);
       }
@@ -74,7 +74,7 @@ export class EnvService {
   replace(ctx: RequestContext, projectId: number, rawInput: unknown): EnvEntry[] {
     const input = parseInput(ReplaceEnvInput, rawInput);
     this.#db.transaction(() => {
-      this.#checkProject(projectId);
+      this.#checkWritable(projectId);
       const existing = new Map(this.#rows(projectId).map((r) => [r.key, r]));
 
       for (const entry of input) {
@@ -132,6 +132,15 @@ export class EnvService {
 
   #checkProject(projectId: number): void {
     if (!this.#db.get('SELECT 1 FROM projects WHERE id = ?', projectId)) throw notFound(`Project ${projectId}`);
+  }
+
+  /** Static sites have no server to read env vars, so setting one is refused rather than silently ignored. */
+  #checkWritable(projectId: number): void {
+    const p = this.#db.get<{ name: string; kind: string }>('SELECT name, kind FROM projects WHERE id = ?', projectId);
+    if (!p) throw notFound(`Project ${projectId}`);
+    if (p.kind === 'static') {
+      throw new AppError('validation', `${p.name} is a static site: nothing reads env vars at runtime, so bake configuration into the build`);
+    }
   }
 }
 

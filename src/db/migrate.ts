@@ -7,6 +7,14 @@ export const defaultMigrationsDir = fileURLToPath(new URL('./migrations/', impor
 
 type Migration = { version: number; name: string; sql: string };
 
+/**
+ * A migration that starts with this line runs with foreign keys off, as
+ * SQLite needs to rebuild a table that others reference: otherwise dropping
+ * the old table would cascade into its children. Foreign keys are checked
+ * before it commits.
+ */
+export const FOREIGN_KEYS_OFF = '-- migrate: foreign-keys-off';
+
 function loadMigrations(dir: string): Migration[] {
   const migrations: Migration[] = [];
   for (const file of readdirSync(dir).filter((f) => f.endsWith('.sql')).sort()) {
@@ -35,10 +43,23 @@ export function migrate(db: Db, dir: string = defaultMigrationsDir): number[] {
 
   const applied: number[] = [];
   for (const m of migrations.slice(current)) {
-    db.transaction(() => {
-      db.exec(m.sql);
-      db.run('INSERT INTO schema_migrations (version, name) VALUES (?, ?)', m.version, m.name);
-    });
+    const keysOff = m.sql.startsWith(FOREIGN_KEYS_OFF);
+    // Only takes effect outside a transaction.
+    if (keysOff) db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.transaction(() => {
+        db.exec(m.sql);
+        if (keysOff) {
+          const broken = db.all<{ table: string; parent: string }>('PRAGMA foreign_key_check');
+          if (broken.length > 0) {
+            throw new Error(`Migration ${m.version} broke foreign keys: ${broken.map((b) => `${b.table} -> ${b.parent}`).join(', ')}`);
+          }
+        }
+        db.run('INSERT INTO schema_migrations (version, name) VALUES (?, ?)', m.version, m.name);
+      });
+    } finally {
+      if (keysOff) db.exec('PRAGMA foreign_keys = ON');
+    }
     applied.push(m.version);
   }
   return applied;

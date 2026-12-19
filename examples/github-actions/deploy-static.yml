@@ -1,0 +1,62 @@
+# Builds a static site and sends it to Vibeship, which stores it as a new
+# release and serves it with Caddy: no image, registry or container. Copy it
+# to .github/workflows/deploy.yml in the site's repository.
+#
+# Repository secret (Settings > Secrets and variables > Actions):
+#   WEBHOOK_URL  the URL rotate_webhook returned once. It is a secret:
+#                anyone holding it can deploy the project, so never echo it.
+#
+# The webhook stores the release and queues its deploy, which switches the
+# route in about a second. If the archive is refused (no index.html at its
+# top, a symlink, too large), nothing changes and this step fails with the
+# reason. Check the outcome with list_deploys or get_deploy_logs.
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# One deploy at a time; a newer push waits for the one in flight.
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+env:
+  # The folder the build writes, whose contents become the site.
+  SITE_DIR: dist
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Build
+        run: |
+          npm ci
+          npm run build
+
+      - name: Deploy
+        shell: bash
+        env:
+          WEBHOOK_URL: ${{ secrets.WEBHOOK_URL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$WEBHOOK_URL" ]]; then echo "::error::Add the WEBHOOK_URL repository secret"; exit 1; fi
+          if [[ ! -f "$SITE_DIR/index.html" ]]; then echo "::error::$SITE_DIR/index.html not found; set SITE_DIR to the build folder"; exit 1; fi
+          # The folder's contents, so index.html is at the top of the archive.
+          tar -czf site.tar.gz -C "$SITE_DIR" .
+          # The URL is passed from the environment and never printed.
+          curl -sS --fail-with-body --retry 3 -X POST -H 'Content-Type: application/gzip' --data-binary @site.tar.gz "$WEBHOOK_URL"
+          echo
+          echo "Uploaded $(du -h site.tar.gz | cut -f1) from $SITE_DIR" >> "$GITHUB_STEP_SUMMARY"

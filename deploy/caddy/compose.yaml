@@ -13,6 +13,9 @@ services:
     volumes:
       - ./caddy.json:/etc/caddy/caddy.json:ro
       - ./certs:/etc/caddy/certs:ro
+      # Static projects' releases (<STACK_ROOT>/_static), served by file_server.
+      # Read-only, and only this folder: Caddy never sees a project's .env.
+      - ../_static:/srv/static:ro
       - data:/data
       - config:/config
     networks:

@@ -8,6 +8,7 @@ import { fetchProbe, type HealthTiming, type HttpProbe } from '../deploy/health.
 import { DeployLogs } from '../deploy/logs.ts';
 import { DeployQueue } from '../deploy/queue.ts';
 import { RouteSync } from '../deploy/routes.ts';
+import { StaticReleases } from '../deploy/static-site.ts';
 import { CliDockerRunner } from '../docker/cli-runner.ts';
 import type { DockerRunner } from '../docker/runner.ts';
 import { HostMonitor, type HostSource } from '../system/host.ts';
@@ -53,17 +54,18 @@ export function createServices(deps: {
   const sessions = new SessionService({ db, audit });
   const logs = new DeployLogs(db);
   const files = new ProjectFiles({ db, stackRoot: config.stackRoot, lchown: deps.lchown });
+  const releases = new StaticReleases({ stackRoot: config.stackRoot });
 
   const engine = new DeployEngine({
-    db, projects, env, registries, settings, logs, files, docker, caddy,
+    db, projects, env, registries, settings, logs, files, releases, docker, caddy,
     probe: deps.probe ?? fetchProbe,
     timing: deps.timing,
   });
   const queue = new DeployQueue({ db, engine, enabled: deps.runDeploys });
   const routes = new RouteSync({ db, caddy });
-  const deploys = new DeployService({ db, audit, projects, engine, queue, logs, files, docker, caddy });
+  const deploys = new DeployService({ db, audit, projects, engine, queue, logs, files, releases, docker, caddy });
   const host = new HostMonitor({ source: deps.hostSource });
   const metrics = new MetricsService({ docker, host, projects });
 
-  return { audit, box, projects, env, registries, settings, tokens, sessions, deploys, engine, queue, routes, files, docker, host, metrics };
+  return { audit, box, projects, env, registries, settings, tokens, sessions, deploys, engine, queue, routes, files, releases, docker, host, metrics };
 }

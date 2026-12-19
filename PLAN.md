@@ -109,7 +109,7 @@ Phases 5 and 6 both sit on top of the service layer from phases 1 to 4 and can b
 - [x] Layout: sidebar, dense tables, status pills, rendered on the server with `hono/html` (`src/ui/`). Pages send a strict Content-Security-Policy: scripts only from `/static/ui.js`, no framing, forms post only to Vibeship.
 - [x] Dashboard listing every project with status, hostname, current version and last deploy.
 - [x] Project page with tabs: overview (with live containers from Docker), deploys, logs, env, compose (YAML editor and version history, any version can be deployed again) and settings (including webhook URL and drift warnings). Stop, start and restart sit in the page header.
-- [x] New project wizard for image and compose projects, with env and secret env as `KEY=value` lines and an optional deploy right away. A form with an error comes back with what was typed, except secrets.
+- [x] New project wizard for image, compose and static projects, with env and secret env as `KEY=value` lines and an optional deploy right away. A form with an error comes back with what was typed, except secrets.
 - [x] Deploy view with live logs over server-sent events, in a little vanilla JS (`src/ui/static/ui.js`); it reloads when the deploy finishes. The logs tab streams the routed container's logs the same way.
 - [x] Settings pages for registries, API tokens (shown once, with the `claude mcp add` command) and the audit log, plus the health check timeout.
 - [x] Forms post back and redirect with a one-shot notice in a cookie; they go through the same origin check as the API. API tokens don't open the UI.
@@ -131,6 +131,18 @@ Phases 5 and 6 both sit on top of the service layer from phases 1 to 4 and can b
 - A push to a repo with the sample workflow goes live at its subdomain within a couple of minutes.
 - A broken image is replaced by the previous version once its health check fails.
 - An agent with a deploy token can create, deploy and debug a project through MCP alone.
+
+## Static projects
+
+A third kind of project for sites with no server code, served by Caddy from disk with no image, registry or container.
+
+- [x] Migration 5: `projects.kind` allows `static` (the table is rebuilt with foreign keys off, which the migration runner now supports with a `-- migrate: foreign-keys-off` first line), plus `static_sources` (spa, live release) and `static_releases`.
+- [x] Releases (`src/deploy/static-site.ts`): a tar or tar.gz parsed by Vibeship itself, refusing links, devices, `..` and absolute paths, with `index.html` at the top and size and file limits; the digest hashes paths and contents; written to a fresh folder under `<STACK_ROOT>/_static/<project>/` and renamed into place; the newest 10 kept plus the live one.
+- [x] Deploy: check the release is on disk, then one Caddy route change to a `file_server` subroute (files, folders with their `index.html`, then `/index.html` for single-page apps or the site's `404.html` with status 404). Checked against a real Caddy 2.10: route JSON accepted, reconcile idempotent, folder redirects, SPA fallback, 404 page, path traversal refused.
+- [x] Uploads through the webhook (the archive is the body), `POST /api/projects/:id/releases`, the Releases tab in the UI, and MCP `upload_site` (files as text or base64). `list_releases` and `deploy { digest }` go back to a kept release.
+- [x] Caddy mounts `<STACK_ROOT>/_static` read-only at `/srv/static` in dev and production; `bootstrap.sh` creates the folder.
+- [x] Deploy guide for static projects (`get_deploy_guide { kind: "static" }`) and `examples/github-actions/deploy-static.yml`, generated from the code like the image guide and checked by tests.
+- [ ] Run the new static case in the integration suite (`npm run test:integration`) on the dev stack.
 
 ## After the MVP
 

@@ -10,6 +10,8 @@ services:
       - 127.0.0.1:8080:80
     volumes:
       - ./dev/caddy/caddy.json:/etc/caddy/caddy.json:ro
+      # Static projects' releases, served by file_server (see src/deploy/layout.ts).
+      - ${STACK_ROOT:?run the stack with npm run dev}/_static:/srv/static:ro
       - caddy-data:/data
       - caddy-config:/config
     networks:

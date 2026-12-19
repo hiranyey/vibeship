@@ -3,11 +3,11 @@ import { randomToken, sha256Hex } from '../crypto/tokens.ts';
 import type { Db } from '../db/db.ts';
 import { AppError, notFound } from '../errors.ts';
 import { checkCompose, renderComposeProject } from '../compose/validate.ts';
-import { COMPOSE_DATA_OWNER_MESSAGE, ComposeVersionFields, CreateProjectInput, RESERVED_NAMES, UpdateProjectInput } from '../schemas.ts';
+import { COMPOSE_DATA_OWNER_MESSAGE, ComposeVersionFields, CreateProjectInput, IMAGE_ONLY_FIELDS, RESERVED_NAMES, UpdateProjectInput } from '../schemas.ts';
 import type { AuditLog } from './audit.ts';
 import { parseInput } from './validate.ts';
 
-export type ProjectKind = 'image' | 'compose';
+export type ProjectKind = 'image' | 'compose' | 'static';
 export type ProjectStatus = 'created' | 'deploying' | 'running' | 'failed' | 'stopped';
 
 export type ImageSource = {
@@ -19,6 +19,23 @@ export type ImageSource = {
   /** "<uid>:<gid>" that owns `data/`, applied on each deploy; null leaves it owned by root. */
   dataOwner: string | null;
   currentDigest: string | null;
+};
+
+export type StaticSource = {
+  /** Unknown paths serve /index.html with status 200, for single-page apps; otherwise 404.html or a plain 404. */
+  spa: boolean;
+  /** The digest of the release that last deployed healthy. */
+  currentRelease: string | null;
+};
+
+/** An uploaded release of a static project, still on disk. */
+export type StaticRelease = {
+  digest: string;
+  fileCount: number;
+  sizeBytes: number;
+  createdBy: string;
+  createdAt: string;
+  live: boolean;
 };
 
 export type ComposeVersion = {
@@ -48,6 +65,7 @@ export type Project = {
   compose: ComposeVersion | null;
   /** The compose version that last deployed healthy, for compose projects. */
   deployedComposeVersion: number | null;
+  static: StaticSource | null;
 };
 
 /** A compose version with its YAML, as the user wrote it. */
@@ -83,6 +101,14 @@ type ComposeVersionRow = {
   port: number;
   health_path: string | null;
   note: string | null;
+  created_by: string;
+  created_at: string;
+};
+
+type StaticReleaseRow = {
+  digest: string;
+  file_count: number;
+  size_bytes: number;
   created_by: string;
   created_at: string;
 };
@@ -132,7 +158,7 @@ export class ProjectService {
         input.name, input.kind, hostname, by,
       );
 
-      let port: number;
+      let port: number | null;
       if (input.kind === 'image') {
         if (input.registryId != null) this.#checkRegistry(input.registryId);
         this.#db.run(
@@ -141,9 +167,12 @@ export class ProjectService {
           id, input.registryId ?? null, input.imageRef, input.containerPort, input.healthPath ?? null, input.memLimit ?? null, input.dataOwner ?? null,
         );
         port = input.containerPort;
-      } else {
+      } else if (input.kind === 'compose') {
         this.#insertComposeVersion(id, input.name, 1, input, by);
         port = input.port;
+      } else {
+        this.#db.run('INSERT INTO static_sources (project_id, spa) VALUES (?, ?)', id, input.spa ? 1 : 0);
+        port = null;
       }
 
       this.#db.run(
@@ -151,7 +180,9 @@ export class ProjectService {
         id, hostname, upstream(input.name, port),
       );
       this.#audit.record(ctx, 'project.create', `project:${id}`, {
-        name: input.name, kind: input.kind, hostname, ...(input.kind === 'image' && input.dataOwner ? { dataOwner: input.dataOwner } : {}),
+        name: input.name, kind: input.kind, hostname,
+        ...(input.kind === 'image' && input.dataOwner ? { dataOwner: input.dataOwner } : {}),
+        ...(input.kind === 'static' && input.spa ? { spa: true } : {}),
       });
       return this.get(id);
     });
@@ -162,12 +193,19 @@ export class ProjectService {
 
     return this.#db.transaction(() => {
       const project = this.get(id);
-      const { hostname: newHostname, ...imageFields } = input;
+      const { hostname: newHostname, spa, ...imageFields } = input;
       if (project.kind === 'compose' && imageFields.dataOwner !== undefined) {
         throw new AppError('validation', `dataOwner: ${COMPOSE_DATA_OWNER_MESSAGE}`);
       }
-      if (project.kind === 'compose' && Object.keys(imageFields).length > 0) {
+      if (project.kind === 'compose' && (Object.keys(imageFields).length > 0 || spa !== undefined)) {
         throw new AppError('validation', `Only the hostname of a compose project can be changed here; save a new compose version for the rest`);
+      }
+      if (project.kind === 'static' && Object.keys(imageFields).length > 0) {
+        const given = IMAGE_ONLY_FIELDS.filter((k) => imageFields[k] !== undefined);
+        throw new AppError('validation', `${given.join(', ')}: only image projects have ${given.length === 1 ? 'this setting' : 'these settings'}; a static project has a hostname and spa`);
+      }
+      if (project.kind === 'image' && spa !== undefined) {
+        throw new AppError('validation', 'spa: only static projects have it');
       }
 
       const changes: Record<string, unknown> = {};
@@ -194,6 +232,11 @@ export class ProjectService {
           this.#db.run(`UPDATE image_sources SET ${column} = ? WHERE project_id = ?`, value, id);
           changes[column] = value;
         }
+      }
+
+      if (project.kind === 'static' && spa !== undefined && spa !== project.static?.spa) {
+        this.#db.run('UPDATE static_sources SET spa = ? WHERE project_id = ?', spa ? 1 : 0, id);
+        changes.spa = spa;
       }
 
       if (Object.keys(changes).length > 0) {
@@ -254,16 +297,33 @@ export class ProjectService {
     );
   }
 
+  /** A static project's releases still on disk, newest first. */
+  listReleases(id: number): StaticRelease[] {
+    const project = this.get(id);
+    if (project.kind !== 'static') throw new AppError('validation', 'Only static projects have releases');
+    return this.#db
+      .all<StaticReleaseRow>('SELECT * FROM static_releases WHERE project_id = ? ORDER BY created_at DESC, digest', id)
+      .map((r) => ({
+        digest: r.digest,
+        fileCount: r.file_count,
+        sizeBytes: r.size_bytes,
+        createdBy: r.created_by,
+        createdAt: r.created_at,
+        live: r.digest === project.static?.currentRelease,
+      }));
+  }
+
   /**
-   * Generates a new webhook token for an image project, replacing any old one
-   * so its URL stops working. The token is returned once; only its hash is kept.
+   * Generates a new webhook token for an image or static project, replacing
+   * any old one so its URL stops working. The token is returned once; only
+   * its hash is kept.
    */
   rotateWebhook(ctx: RequestContext, id: number): { token: string; project: Project } {
     const token = randomToken();
     return this.#db.transaction(() => {
       const project = this.get(id);
-      if (project.kind !== 'image') {
-        throw new AppError('validation', 'Webhooks deploy images pushed by CI, so only image projects have one');
+      if (project.kind === 'compose') {
+        throw new AppError('validation', 'Webhooks deploy what CI built: image and static projects have one, compose projects do not');
       }
       this.#db.run(`UPDATE projects SET webhook_token_hash = ?, updated_at = ${NOW} WHERE id = ?`, sha256Hex(token), id);
       this.#audit.record(ctx, project.hasWebhook ? 'webhook.rotate' : 'webhook.create', `project:${id}`, { name: project.name });
@@ -289,7 +349,7 @@ export class ProjectService {
   /** Keeps the project's route row in step with its hostname and port. */
   #syncRoute(id: number): void {
     const p = this.get(id);
-    const port = p.image?.containerPort ?? p.compose?.port;
+    const port = p.kind === 'static' ? null : p.image?.containerPort ?? p.compose?.port;
     if (port === undefined) throw new Error(`Project ${id} has no port`);
     this.#db.run('UPDATE routes SET hostname = ?, upstream = ? WHERE project_id = ?', p.hostname, upstream(p.name, port), id);
   }
@@ -334,6 +394,9 @@ export class ProjectService {
           row.id,
         )
       : undefined;
+    const site = row.kind === 'static'
+      ? this.#db.get<{ spa: number; current_release: string | null }>('SELECT spa, current_release FROM static_sources WHERE project_id = ?', row.id)
+      : undefined;
 
     return {
       id: row.id,
@@ -361,6 +424,7 @@ export class ProjectService {
       deployedComposeVersion: row.current_compose_version_id === null
         ? null
         : this.#db.get<{ version: number }>('SELECT version FROM compose_versions WHERE id = ?', row.current_compose_version_id)?.version ?? null,
+      static: site ? { spa: site.spa === 1, currentRelease: site.current_release } : null,
     };
   }
 }
@@ -378,7 +442,11 @@ function composeView(r: ComposeVersionRow): ComposeVersion {
   };
 }
 
-/** Caddy reaches the routed container through its `<project>` alias on `web`. */
-function upstream(name: string, port: number): string {
-  return `${name}:${port}`;
+/**
+ * Caddy reaches the routed container through its `<project>` alias on `web`.
+ * A static project has no container: Caddy serves its files, which the
+ * route row records as `static:<project>`.
+ */
+export function upstream(name: string, port: number | null): string {
+  return port === null ? `static:${name}` : `${name}:${port}`;
 }
