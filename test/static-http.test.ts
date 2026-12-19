@@ -160,6 +160,22 @@ test('an agent ships a static page over MCP with no CI at all', async (t) => {
     return (r.isError ? { error: text } : JSON.parse(text)) as T & { error?: string };
   };
 
+  // What an agent sees on connecting tells it static projects exist and when to pick them.
+  const instructions = client.getInstructions() ?? '';
+  assert.match(instructions, /"static": plain files/);
+  assert.match(instructions, /prefer static/);
+  assert.match(instructions, /Static setup order:\n1\. create_project \{ kind: "static"/);
+  const tools = new Map((await client.listTools()).tools.map((x) => [x.name, x]));
+  for (const name of ['list_projects', 'get_project', 'get_status', 'get_container_logs', 'get_deploy_guide', 'create_project', 'update_project', 'deploy', 'set_env', 'stop', 'list_releases', 'upload_site']) {
+    assert.match(tools.get(name)?.description ?? '', /static/i, `${name} mentions static projects`);
+  }
+  const kind = (tools.get('create_project')!.inputSchema.properties as Record<string, { enum?: string[]; description?: string }>).kind!;
+  assert.deepEqual(kind.enum, ['image', 'compose', 'static']);
+  assert.match(kind.description ?? '', /static: plain files/);
+  const prompt = (await client.listPrompts()).prompts.find((x) => x.name === 'ship_new_app')!;
+  assert.match(prompt.description ?? '', /Static/);
+  assert.match(prompt.arguments!.find((x) => x.name === 'kind')!.description ?? '', /static/);
+
   const created = await call<{ kind: string; hostname: string }>('create_project', { kind: 'static', name: 'landing', spa: true });
   assert.deepEqual([created.kind, created.hostname], ['static', 'landing.localhost']);
   const up = await call<{ release: { digest: string }; deployId: number; status: string }>('upload_site', {

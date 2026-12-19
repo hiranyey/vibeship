@@ -66,7 +66,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   // Read
 
   tool('list_projects', 'read', {
-    description: 'All projects with their kind, hostname, status and live version.',
+    description: 'All projects with their kind (image, compose or static), hostname, status and live version: an image digest, a compose version number, or a static release digest.',
     inputSchema: {},
     annotations: read,
   }, () => s.projects.list().map((p) => ({
@@ -79,7 +79,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   })));
 
   tool('get_project', 'read', {
-    description: 'A project\'s configuration, route, env vars (secret values are never returned), current version, latest compose file, and any drift between the files on disk and the database.',
+    description: 'A project\'s configuration, route, env vars (secret values are never returned), current version, latest compose file, and any drift between the files on disk and the database. For a static project, project.static has spa and currentRelease (list_releases has the rest); it has no env vars or files to drift.',
     inputSchema: { project },
     annotations: read,
   }, ({ project: ref }) => {
@@ -99,13 +99,13 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, () => s.registries.list());
 
   tool('get_status', 'read', {
-    description: 'Live state from Docker: each of the project\'s containers with its state, plus the last deploy.',
+    description: 'Live state from Docker: each of the project\'s containers with its state, plus the last deploy and the live version. A static project has no containers (Caddy serves its files), so containers is always empty; status and liveVersion say whether it is serving.',
     inputSchema: { project },
     annotations: read,
   }, ({ project: ref }) => s.deploys.status(find(ref).id));
 
   tool('get_resource_usage', 'read', {
-    description: 'CPU and memory. Without project: the VM (cores, CPU %, memory used/total, load) and each project\'s share, busiest first. With project: that project\'s containers. cpuPercent is percent of one core (200 = two cores); cpuShare and memShare are percent of the whole VM.',
+    description: 'CPU and memory. Without project: the VM (cores, CPU %, memory used/total, load) and each project\'s share, busiest first. With project: that project\'s containers (none for a static project, which uses no CPU or memory of its own). cpuPercent is percent of one core (200 = two cores); cpuShare and memShare are percent of the whole VM.',
     inputSchema: { project: project.optional() },
     annotations: read,
   }, async ({ project: ref }) => {
@@ -137,7 +137,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   });
 
   tool('get_container_logs', 'read', {
-    description: 'The tail of a container\'s logs. By default the routed container; for compose projects pass service to read another service.',
+    description: 'The tail of a container\'s logs. By default the routed container; for compose projects pass service to read another service. Static projects have no container and so no logs: use get_deploy_logs to see why an upload or deploy failed.',
     inputSchema: {
       project,
       service: z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$/).optional().describe('Compose service name'),
@@ -164,10 +164,10 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref }) => s.projects.listReleases(find(ref).id));
 
   tool('get_deploy_guide', 'read', {
-    description: 'How to ship an app to Vibeship, as markdown: image and registry conventions, persistent data, env vars and secrets, networking, health checks and rollback, the compose allowlist, a complete GitHub Actions workflow for the webhook, and troubleshooting with the exact error messages. Without a project it is the general guide (optionally for one kind); with a project it fills in that project\'s real values (image, hostname, port, health path, data mount, env key names, whether a webhook exists, last deploy). It never contains secret values, webhook URLs or tokens. Read it before creating or shipping a project.',
+    description: 'How to ship an app to Vibeship, as markdown: image and registry conventions, persistent data, env vars and secrets, networking, health checks and rollback, the compose allowlist, a complete GitHub Actions workflow for the webhook, and troubleshooting with the exact error messages. With kind "static": how static sites (plain files served by Caddy, no container) are uploaded, what an archive may contain, how requests are served, going back to a release, and a CI workflow that posts the build as a .tar.gz. Without a project it is the general guide (optionally for one kind); with a project it fills in that project\'s real values (image, hostname, port, health path, data mount, env key names, live release, whether a webhook exists, last deploy). It never contains secret values, webhook URLs or tokens. Read it before creating or shipping a project.',
     inputSchema: {
       project: project.optional(),
-      kind: z.enum(['image', 'compose', 'static']).optional().describe('Only the parts for this kind of project; ignored when project is given'),
+      kind: z.enum(['image', 'compose', 'static']).optional().describe('Only the parts for this kind of project: image (a container from a registry), compose (a compose file) or static (plain files, no container); ignored when project is given'),
     },
     annotations: read,
   }, ({ project: ref, kind }) => renderDeployGuide({
@@ -180,16 +180,16 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
 
   server.registerResource('deploy-guide', GUIDE_URI, {
     title: 'Vibeship deploy guide',
-    description: 'The general deploy guide, for both kinds of project; get_deploy_guide fills it in for one project.',
+    description: 'The general deploy guide for image and compose projects, with a summary of static projects; get_deploy_guide { kind: "static" } has the full static guide, and with a project it fills in that project.',
     mimeType: 'text/markdown',
   }, (uri) => ({ contents: [{ uri: uri.href, mimeType: 'text/markdown', text: renderDeployGuide({ ctx: guideContext(s, baseDomain) }) }] }));
 
   server.registerPrompt('ship_new_app', {
     title: 'Ship a new app',
-    description: 'Walks through shipping a new app in the right order: read the guide, create_project, set_env, rotate_webhook, the first CI push, then verify.',
+    description: 'Walks through shipping a new app in the right order. Image: read the guide, create_project, set_env, rotate_webhook, the first CI push, then verify. Static (a site with no server code): read the guide, create_project, then upload_site for a small site or rotate_webhook and a CI workflow for a larger one, then verify.',
     argsSchema: {
       project: z.string().describe('The new project\'s name: a lowercase slug'),
-      kind: z.enum(['image', 'compose', 'static']).optional().describe('Default image'),
+      kind: z.enum(['image', 'compose', 'static']).optional().describe('image (default): a container image from a registry; compose: a compose file; static: plain files such as a built Vite site, served with no container'),
     },
   }, ({ project: name, kind }) => ({
     messages: [{ role: 'user', content: { type: 'text', text: shipNewAppPrompt(name, kind ?? 'image', baseDomain) } }],
@@ -200,7 +200,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   tool('create_project', 'deploy', {
     description: 'Creates an image, compose or static project. Image projects need imageRef (without a digest) and containerPort; compose projects need composeYaml, routedService (the service to route to) and port; static projects (plain HTML, CSS and JS, served by Caddy with no container) need nothing more, and take spa: true for a single-page app. The hostname defaults to <name>.<base domain>. Nothing runs until you deploy, or for static projects until you upload_site.',
     inputSchema: {
-      kind: z.enum(['image', 'compose', 'static']),
+      kind: z.enum(['image', 'compose', 'static']).describe('image: one container from a registry image; compose: a compose file with helpers such as a database; static: plain files (HTML, CSS, JS, images) served by Caddy with no container, best for any site with no server code'),
       name: z.string().describe('Lowercase slug: letters, digits and hyphens, starting with a letter'),
       hostname: z.string().optional(),
       imageRef: z.string().optional().describe('Image projects: e.g. registry.example.com/library/app:latest'),
@@ -265,7 +265,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref, ...version }) => s.projects.addComposeVersion(ctx, find(ref).id, defined(version)));
 
   tool('set_env', 'deploy', {
-    description: 'Sets and unsets env vars; keys not mentioned are left alone. Mark secrets with secret: true; their values can never be read back. Takes effect on the next deploy.',
+    description: 'Sets and unsets env vars of an image or compose project; keys not mentioned are left alone. Mark secrets with secret: true; their values can never be read back. Takes effect on the next deploy. Static projects are refused: nothing reads env vars at runtime, so configuration goes into the build.',
     inputSchema: {
       project,
       set: z.record(z.string(), z.object({ value: z.string(), secret: z.boolean().optional() })).optional(),
@@ -290,9 +290,9 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   for (const action of ['restart', 'stop', 'start'] as const) {
     tool(action, 'deploy', {
       description: {
-        restart: 'Restarts a deployed project\'s containers.',
-        stop: 'Stops a deployed project\'s containers; its hostname answers 404 until start.',
-        start: 'Starts a stopped project\'s containers again.',
+        restart: 'Restarts a deployed project\'s containers. For a static project, sends its route to Caddy again.',
+        stop: 'Stops a deployed project\'s containers, or for a static project removes its route; its hostname answers 404 until start.',
+        start: 'Starts a stopped project\'s containers again, or for a static project brings its route back.',
       }[action],
       inputSchema: { project },
       annotations: { ...write, destructiveHint: action === 'stop' },
@@ -302,7 +302,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   // Admin
 
   tool('delete_project', 'admin', {
-    description: 'Removes a project\'s containers, route and database rows. Its data/ folder and named volumes are kept unless deleteData is true.',
+    description: 'Removes a project\'s containers, route and database rows. Its data/ folder and named volumes are kept unless deleteData is true. A static project\'s releases are always deleted.',
     inputSchema: { project, deleteData: z.boolean().optional() },
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   }, async ({ project: ref, deleteData }) => {

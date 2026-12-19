@@ -556,7 +556,12 @@ function projectSection(p: ProjectSnapshot, ctx: GuideContext): string {
 export function serverInstructions(baseDomain: string): string {
   return `Vibeship deploys apps on one server, each at its own hostname (default <project>.${baseDomain}) behind Caddy. Before shipping anything, call get_deploy_guide: it has the full contract, and given a project it fills in that project's real values.
 
-Projects are "image" (one container from a registry image, deployed pinned by digest), "compose" (a compose file you write, checked against an allowlist) or "static" (plain files such as a built Vite site, served by Caddy with no container: create it, then upload_site for a small site or have CI post a .tar.gz to its webhook; get_deploy_guide { kind: "static" } has the details). For a site with no server code, prefer static: it needs no image, registry or Dockerfile.
+Projects are one of three kinds:
+- "image": one container from a registry image, deployed pinned by digest. For apps with server code.
+- "compose": a compose file you write, checked against an allowlist. For an app with helpers such as a database.
+- "static": plain files (HTML, CSS, JS, images), such as a built Vite, Astro or plain HTML site, served by Caddy straight from disk with no container. For any site with no server code, prefer static: it needs no Dockerfile, image, registry or health check, and costs nothing while idle.
+
+Pick the kind first: if the app only needs to be downloaded by a browser (no server process, no database), make it static.
 
 Image project contract:
 - One image per project at ${IMAGE_REPOSITORY_BASE}/<project>, pushed as :latest and :<git sha>; create the project with imageRef <that repository>:latest.
@@ -564,7 +569,17 @@ Image project contract:
 - If the image runs as a non-root user, set dataOwner (e.g. "1000:1000") so it can write ${IMAGE_DATA_MOUNT}.
 - CI POSTs {"digest":"sha256:<64 hex>","image":"<repository>"} as JSON to the project's webhook URL. A request with no JSON body or a malformed digest is rejected (400). "image", if sent, must be the project's repository. The deploy pulls <repository>@<digest>, so a digest from any other repository fails at the pull and the running version keeps serving.
 
-Setup order:
+Static project contract:
+- index.html at the top of the site; only files and folders (symlinks are refused); no runtime env vars, so configuration is baked in at build time, and everything in the site is public.
+- Every upload is a whole new release (not a patch) and goes live in about a second; a failed one changes nothing. list_releases shows the kept releases, and deploy { digest } puts one back.
+- spa: true serves /index.html for unknown paths (client-side routing); otherwise they get the site's 404.html with status 404.
+
+Static setup order:
+1. create_project { kind: "static", name, spa? }.
+2. Small site (under 1 MiB in all): upload_site with every file (base64 for binaries). Larger site or deploys on every push: rotate_webhook (admin scope), store the URL as the ${STATIC_CI_SECRET} repository secret without printing it, and commit the workflow from get_deploy_guide { project }, which posts the build folder as a .tar.gz.
+3. Verify with get_deploy_logs until healthy or failed.
+
+Image setup order:
 1. create_project.
 2. set_env if the app needs config; secret: true values are write-only and never returned.
 3. rotate_webhook (admin scope). The URL is shown only once: store it straight away as the ${CI_SECRETS.webhook} repository secret (with ${CI_SECRETS.username} and ${CI_SECRETS.password}) and never print it.
