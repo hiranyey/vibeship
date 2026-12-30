@@ -22,6 +22,13 @@ test('fills in defaults and derives paths from STACK_ROOT', () => {
   assert.equal(c.tlsMode, 'origin-cert');
   assert.equal(c.caddyAdminUrl, 'http://caddy-api:2019');
   assert.equal(c.oidc, null);
+  assert.equal(c.staticFetchAllowHttp, false);
+});
+
+test('STATIC_FETCH_ALLOW_HTTP turns on http bundle URLs', () => {
+  assert.equal(loadConfig({ ...base, STATIC_FETCH_ALLOW_HTTP: '1' }).staticFetchAllowHttp, true);
+  assert.equal(loadConfig({ ...base, STATIC_FETCH_ALLOW_HTTP: 'true' }).staticFetchAllowHttp, true);
+  assert.equal(loadConfig({ ...base, STATIC_FETCH_ALLOW_HTTP: '0' }).staticFetchAllowHttp, false);
 });
 
 test('treats empty values as unset', () => {

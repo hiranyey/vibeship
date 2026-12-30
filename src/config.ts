@@ -26,6 +26,8 @@ const EnvSchema = z.object({
   OIDC_CLIENT_SECRET: z.string().min(1).optional(),
   // Comma-separated emails allowed to log in. Empty: anyone the provider lets through.
   ADMIN_EMAILS: z.string().optional(),
+  // Allow http:// bundle URLs for deploy_site_from_url. Off by default: https only.
+  STATIC_FETCH_ALLOW_HTTP: z.enum(['0', '1', 'true', 'false', 'yes', 'no']).optional(),
 });
 
 export type Config = {
@@ -47,6 +49,8 @@ export type Config = {
    * rules. Empty means anyone who can log in at the provider is admin.
    */
   adminEmails: string[];
+  /** When true, static site bundles may be downloaded from http:// URLs. Default false. */
+  staticFetchAllowHttp: boolean;
 };
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
@@ -76,6 +80,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     tlsMode: e.TLS_MODE,
     caddyAdminUrl: e.CADDY_ADMIN_URL.replace(/\/+$/, ''),
     adminEmails: (e.ADMIN_EMAILS ?? '').split(',').map((x) => x.trim().toLowerCase()).filter(Boolean),
+    staticFetchAllowHttp: ['1', 'true', 'yes'].includes(e.STATIC_FETCH_ALLOW_HTTP ?? ''),
     oidc: e.OIDC_ISSUER && e.OIDC_CLIENT_ID && e.OIDC_CLIENT_SECRET
       ? {
           issuer: e.OIDC_ISSUER,

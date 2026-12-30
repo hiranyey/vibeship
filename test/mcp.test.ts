@@ -42,7 +42,7 @@ function harness(t: TestContext) {
 }
 
 const READ_TOOLS = ['get_container_logs', 'get_deploy_guide', 'get_deploy_logs', 'get_project', 'get_resource_usage', 'get_status', 'list_deploys', 'list_projects', 'list_registries', 'list_releases'];
-const DEPLOY_TOOLS = ['create_project', 'deploy', 'restart', 'set_env', 'start', 'stop', 'update_compose', 'update_project', 'upload_site'];
+const DEPLOY_TOOLS = ['create_project', 'deploy', 'deploy_site_from_url', 'restart', 'set_env', 'start', 'stop', 'update_compose', 'update_project', 'upload_site'];
 
 test('/mcp takes only bearer API tokens, over POST', async (t) => {
   const h = harness(t);

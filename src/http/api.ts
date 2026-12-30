@@ -91,13 +91,19 @@ export function apiRoutes(deps: { config: Config; services: Services }): Hono<Ap
   app.get('/projects/:id/compose/:version', read, (c) =>
     c.json(s.projects.getComposeVersion(project(c).id, intParam(c.req.param('version'), 'Compose version'))));
 
-  // Static sites: upload the built site as a tar or tar.gz body; it is stored as a release and deployed.
+  // Static sites: upload the built site as a zip, tar or tar.gz body; it is stored as a release and deployed.
   app.get('/projects/:id/releases', read, (c) => c.json(s.projects.listReleases(project(c).id)));
   app.post('/projects/:id/releases', deploy, async (c) => {
     const p = project(c);
     if (p.kind !== 'static') throw new AppError('validation', `${p.name} is not a static project; only static projects take site uploads`);
     const files = readSiteArchive(await readBodyBytes(c, STATIC_UPLOAD_LIMIT_BYTES));
     return c.json(s.deploys.uploadSite(principal(c).ctx, p.id, files, trigger(c)), 202);
+  });
+  // Same auth as the archive upload: a deploy-scope token, or a logged-in session.
+  app.post('/projects/:id/releases/from-url', deploy, async (c) => {
+    const p = project(c);
+    if (p.kind !== 'static') throw new AppError('validation', `${p.name} is not a static project; only static projects take site uploads`);
+    return c.json(await s.deploys.deploySiteFromUrl(principal(c).ctx, p.id, await body(c), trigger(c)), 202);
   });
 
   app.get('/projects/:id/deploys', read, (c) => {

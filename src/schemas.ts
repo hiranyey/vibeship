@@ -125,6 +125,14 @@ export const ReplaceEnvInput = z
   .refine((list) => new Set(list.map((e) => e.key)).size === list.length, 'keys must be unique');
 export type ReplaceEnvInput = z.infer<typeof ReplaceEnvInput>;
 
+/** MCP `deploy_site_from_url` and `POST /api/projects/:id/releases/from-url`. */
+export const SiteFromUrlInput = z.object({
+  url: z.string().min(1).max(2048),
+  /** Folder inside the archive whose contents are the site, e.g. `dist`. */
+  subdir: z.string().min(1).max(1024).optional(),
+});
+export type SiteFromUrlInput = z.infer<typeof SiteFromUrlInput>;
+
 export const DeployInput = z
   .object({
     /** Image projects: an image digest. Static projects: a release digest. */

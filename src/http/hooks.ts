@@ -34,7 +34,7 @@ export const WebhookInput = z.object({
  * - Image projects: CI has pushed an image, and the body carries only its
  *   digest. The deploy pulls `<project repository>@<digest>`, so a digest from
  *   another repository fails at the pull and never replaces the running version.
- * - Static projects: the body is the built site as a tar or tar.gz archive.
+ * - Static projects: the body is the built site as a zip, tar or tar.gz archive.
  *   It is checked and stored as a release, then deployed.
  */
 export function hookRoutes(deps: { services: Services }): Hono<AppEnv> {

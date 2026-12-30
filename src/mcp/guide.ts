@@ -576,7 +576,7 @@ Static project contract:
 
 Static setup order:
 1. create_project { kind: "static", name, spa? }.
-2. Small site (under 1 MiB in all): upload_site with every file (base64 for binaries). Larger site or deploys on every push: rotate_webhook (admin scope), store the URL as the ${STATIC_CI_SECRET} repository secret without printing it, and commit the workflow from get_deploy_guide { project }, which posts the build folder as a .tar.gz.
+2. Small site (under 1 MiB in all): upload_site with every file (base64 for binaries). Larger site: deploy_site_from_url with an https URL to a zip, tar.gz or tar. Deploys on every push: rotate_webhook (admin scope), store the URL as the ${STATIC_CI_SECRET} repository secret without printing it, and commit the workflow from get_deploy_guide { project }, which posts the build folder as a .tar.gz.
 3. Verify with get_deploy_logs until healthy or failed.
 
 Image setup order:
@@ -598,7 +598,8 @@ export function shipNewAppPrompt(project: string, kind: ProjectKind, baseDomain:
         'Check that the site is only files: no server code at runtime, and no secrets in it, since everything is public. If it is built (Vite, Astro, …), note the build folder; it must have index.html at its top.',
         `Call create_project with { "kind": "static", "name": "${project}" }, adding "spa": true for a single-page app with client-side routing. The hostname defaults to ${project}.${baseDomain}.`,
         `For a small site (under 1 MiB in all), call upload_site with every file, then poll get_deploy_logs with the deploy id until it is healthy or failed. You are done.`,
-        `For a larger site or deploys on every push: call rotate_webhook for "${project}" (needs an admin token). The URL is returned only once. Store it straight away as the ${STATIC_CI_SECRET} GitHub repository secret, for example with \`gh secret set ${STATIC_CI_SECRET}\` reading it from stdin, and never print it, log it, commit it or repeat it back.`,
+        `For a larger site, put a zip, tar.gz or tar of the build at an https URL and call deploy_site_from_url with that URL (and subdir if index.html is inside a folder such as dist). Then poll get_deploy_logs until it is healthy or failed.`,
+        `For deploys on every push: call rotate_webhook for "${project}" (needs an admin token). The URL is returned only once. Store it straight away as the ${STATIC_CI_SECRET} GitHub repository secret, for example with \`gh secret set ${STATIC_CI_SECRET}\` reading it from stdin, and never print it, log it, commit it or repeat it back.`,
         `Call get_deploy_guide with { "project": "${project}" }, commit its workflow as .github/workflows/deploy.yml, setting SITE_DIR to the build folder, and push to main.`,
         `Check it with list_deploys for "${project}" and get_deploy_logs until the status is healthy or failed. If the upload was refused, the CI step shows why; follow the guide's Troubleshooting section.`,
       ]

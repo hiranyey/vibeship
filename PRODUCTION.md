@@ -74,7 +74,7 @@ For a site with no server code (a Vite, Astro or plain HTML build), skip the ima
 1. In Vibeship, create a static project (tick *Single-page app* if it uses client-side routing).
 2. Either upload a `.tar.gz` of the build folder's contents on its Releases tab (`tar -czf site.tar.gz -C dist .`), or, for deploys on every push, create the webhook URL on its Settings tab, copy `examples/github-actions/deploy-static.yml` to the site's repository as `.github/workflows/deploy.yml`, set `SITE_DIR` to the build folder and add the `WEBHOOK_URL` secret. No registry secrets are needed. The file is generated from `githubStaticWorkflow` in `src/mcp/static-guide.ts`.
 
-Each upload becomes a release under `/opt/stack/_static/<project>/`, and the deploy switches `<site>.hiranyey.dev` to it in about a second. The Releases tab puts an earlier release back. An agent can do all of this over MCP, and for a small site send the files with `upload_site`, with no CI at all.
+Each upload becomes a release under `/opt/stack/_static/<project>/`, and the deploy switches `<site>.hiranyey.dev` to it in about a second. The Releases tab puts an earlier release back. An agent can do all of this over MCP: `upload_site` for a small site, or `deploy_site_from_url` with an https URL to a zip, tar.gz or tar when the site is over 1 MiB. `POST /api/projects/<name>/releases/from-url` does the same with a deploy-scope token.
 
 ## Updating Vibeship
 

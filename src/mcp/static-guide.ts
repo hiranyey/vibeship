@@ -4,7 +4,8 @@
 import { STATIC_RESPONSE_HEADERS } from '../caddy/client.ts';
 import { STATIC_DIR, STATIC_INDEX, STATIC_NOT_FOUND_PAGE } from '../deploy/layout.ts';
 import { ROUTE_SYNC_INTERVAL_MS } from '../deploy/routes.ts';
-import { STATIC_KEEP_RELEASES, STATIC_MAX_FILES, STATIC_UNPACKED_LIMIT_BYTES, STATIC_UPLOAD_LIMIT_BYTES } from '../deploy/static-site.ts';
+import { STATIC_FETCH_MAX_REDIRECTS, STATIC_FETCH_TIMEOUT_MS } from '../deploy/fetch-bundle.ts';
+import { STATIC_KEEP_RELEASES, STATIC_MAX_FILES, STATIC_UNPACKED_LIMIT_BYTES, STATIC_UPLOAD_LIMIT_BYTES, STATIC_ZIP_MAX_RATIO } from '../deploy/static-site.ts';
 import { STATIC_WEBHOOK_JSON_MESSAGE } from '../http/hooks.ts';
 
 /** The repository secret the static workflow reads. */
@@ -35,7 +36,7 @@ export function staticSummarySection(): string {
   return [
     '## Static sites',
     `- A third kind of project, ${c('static')}, is a folder of files (HTML, CSS, JS, images) that Caddy serves straight from disk: no image, registry, container, health check or env vars, and nothing running while nobody visits. Use it for sites with no server code, such as a Vite or Astro build, docs or a landing page.`,
-    `- Create it with ${c('create_project { kind: "static", name, spa? }')}, then send the files: ${c('upload_site')} for a small site, or CI posts a ${c('.tar.gz')} to the project's webhook. Call ${c('get_deploy_guide { kind: "static" }')} for the details.`,
+    `- Create it with ${c('create_project { kind: "static", name, spa? }')}, then send the files: ${c('upload_site')} for a small site, ${c('deploy_site_from_url')} for a bundle over 1 MiB, or CI posts a ${c('.tar.gz')} to the project's webhook. Call ${c('get_deploy_guide { kind: "static" }')} for the details.`,
   ].join('\n');
 }
 
@@ -60,9 +61,9 @@ export function renderStaticGuide(opts: { project?: StaticSnapshot; baseDomain: 
     ].join('\n'),
     [
       '## What a site may contain',
-      `- ${c(STATIC_INDEX)} at the top of the site (not inside a ${c(`${STATIC_BUILD_DIR}/`)} folder), or the upload is refused.`,
+      `- ${c(STATIC_INDEX)} at the top of the site (not inside a ${c(`${STATIC_BUILD_DIR}/`)} folder), or the upload is refused. ${c('deploy_site_from_url')} strips a single wrapping folder automatically, or a folder named with ${c('subdir')}.`,
       '- Only regular files and folders. Symlinks, hard links, devices and FIFOs are refused, so nothing in a release can point outside it. Paths are relative: absolute paths and `..` are refused, as are control characters.',
-      `- At most ${STATIC_MAX_FILES} files and ${mib(STATIC_UNPACKED_LIMIT_BYTES)} unpacked; an archive upload may be ${mib(STATIC_UPLOAD_LIMIT_BYTES)} compressed. Archives are tar or tar.gz; zip is refused.`,
+      `- At most ${STATIC_MAX_FILES} files and ${mib(STATIC_UNPACKED_LIMIT_BYTES)} unpacked; an archive upload may be ${mib(STATIC_UPLOAD_LIMIT_BYTES)} compressed. Archives are zip, tar or tar.gz, detected from the file content.`,
     ].join('\n'),
     [
       '## How requests are served',
@@ -77,7 +78,8 @@ export function renderStaticGuide(opts: { project?: StaticSnapshot; baseDomain: 
       '## Troubleshooting',
       `- ${c(`${STATIC_INDEX} must be at the top of the archive, but it is at dist/${STATIC_INDEX}`)}: the archive holds the folder instead of its contents. Build it with ${c(`tar -czf site.tar.gz -C ${STATIC_BUILD_DIR} .`)}.`,
       `- ${c('<path> is a symlink; a site may hold only files and folders')}: copy the file the link points to instead, or build without symlinks.`,
-      `- ${c('Zip archives are not supported')}: send a tar.gz.`,
+      `- ${c('The body is not a zip, tar or tar.gz archive')}: send a zip, tar.gz or tar.`,
+      `- ${c('That host is not allowed')}: ${c('deploy_site_from_url')} refused a URL that is not https, or that resolves to a private, loopback or link-local address.`,
       `- ${c(STATIC_WEBHOOK_JSON_MESSAGE.split(':')[0]!)}…: the webhook got JSON; a static project's webhook takes the archive itself as the body.`,
       `- ${c('release sha256:… is no longer on disk; upload the site again')}: the release was pruned (only the newest ${STATIC_KEEP_RELEASES} are kept), so upload it again.`,
       '- The page loads but assets 404: the site was built for a sub-path. Build it for the root (`base: "/"` in Vite).',
@@ -92,7 +94,11 @@ function uploadSection(name: string, p?: StaticSnapshot): string {
     '## Uploading a site',
     `### Small sites: ${c('upload_site')} over MCP`,
     `- ${c(`upload_site { project: "${name}", files: [{ path: "index.html", content: "<!doctype html>…" }, { path: "logo.png", content: "<base64>", encoding: "base64" }] }`)} stores the files as a release and deploys it. Send every file of the site each time: a release is the whole site, not a patch.`,
-    '- The MCP request is limited to 1 MiB in all, so use the webhook for anything larger.',
+    '- The MCP request is limited to 1 MiB in all, so use `deploy_site_from_url` or the webhook for anything larger.',
+    `### Bundles over 1 MiB: ${c('deploy_site_from_url')}`,
+    `- ${c(`deploy_site_from_url { project: "${name}", url: "https://example.com/site.zip" }`)} downloads the bundle, stores it as a release and deploys it. Pass ${c('subdir')} when ${c(STATIC_INDEX)} is inside a named folder, e.g. ${c('dist')}. A single top-level folder wrapping ${c(STATIC_INDEX)} is stripped automatically.`,
+    `- The URL must be https (http only when the server sets ${c('STATIC_FETCH_ALLOW_HTTP')}). Private, loopback, link-local and metadata addresses are refused, including after redirects and DNS. At most ${STATIC_FETCH_MAX_REDIRECTS} redirects and ${STATIC_FETCH_TIMEOUT_MS / 1000}s. The download is capped at ${mib(STATIC_UPLOAD_LIMIT_BYTES)} compressed; unpacked size, file count and zip-bomb ratio (${STATIC_ZIP_MAX_RATIO}:1) match an uploaded archive.`,
+    `- Same return as ${c('upload_site')}: ${c('release')} and ${c('deployId')}. ${c(`POST /api/projects/${name}/releases/from-url`)} with a deploy-scope token takes ${c('{ "url", "subdir?" }')} and answers like an archive upload.`,
     '### From CI: the webhook',
     `- ${c('rotate_webhook')} (admin scope) creates the project's webhook URL, or replaces it; an old URL stops working at once. **The URL is returned only once.** Store it as the ${c(STATIC_CI_SECRET)} repository secret and never print, log or commit it: anyone holding it can deploy the project.${p ? ` This project ${p.hasWebhook ? 'has a webhook already' : 'has no webhook yet'}.` : ''}`,
     `- CI builds the site, archives the build folder's contents and posts the archive as the request body: ${c(`tar -czf site.tar.gz -C ${STATIC_BUILD_DIR} .`)}, then ${c(`curl --fail-with-body -sS --data-binary @site.tar.gz -H "Content-Type: application/gzip" "$${STATIC_CI_SECRET}"`)}.`,
@@ -105,7 +111,7 @@ function uploadSection(name: string, p?: StaticSnapshot): string {
     githubStaticWorkflow().trimEnd(),
     '```',
     '### With an API token',
-    `- ${c(`POST /api/projects/${name}/releases`)} with a deploy-scope token (${c('Authorization: Bearer <token>')}) takes the same archive body and answers the same way. ${c(`GET /api/projects/${name}/releases`)} lists the releases.`,
+    `- ${c(`POST /api/projects/${name}/releases`)} with a deploy-scope token (${c('Authorization: Bearer <token>')}) takes the same archive body and answers the same way. ${c(`POST /api/projects/${name}/releases/from-url`)} takes ${c('{ "url", "subdir?" }')} and downloads the bundle. ${c(`GET /api/projects/${name}/releases`)} lists the releases.`,
   ].join('\n');
 }
 
