@@ -8,6 +8,7 @@ import { fetchProbe, type HealthTiming, type HttpProbe } from '../deploy/health.
 import { DeployLogs } from '../deploy/logs.ts';
 import { DeployQueue } from '../deploy/queue.ts';
 import { RouteSync } from '../deploy/routes.ts';
+import { type BundleDownload, downloadSiteBundle } from '../deploy/fetch-bundle.ts';
 import { StaticReleases } from '../deploy/static-site.ts';
 import { CliDockerRunner } from '../docker/cli-runner.ts';
 import type { DockerRunner } from '../docker/runner.ts';
@@ -27,7 +28,7 @@ export type Services = ReturnType<typeof createServices>;
 
 export function createServices(deps: {
   db: Db;
-  config: Pick<Config, 'baseDomain' | 'masterKey' | 'stackRoot' | 'caddyAdminUrl'>;
+  config: Pick<Config, 'baseDomain' | 'masterKey' | 'stackRoot' | 'caddyAdminUrl'> & { staticFetchAllowHttp?: boolean };
   /** Fakes for tests; real implementations by default. */
   docker?: DockerRunner;
   caddy?: CaddyApi;
@@ -39,6 +40,8 @@ export function createServices(deps: {
   hostSource?: HostSource;
   /** False for processes that share the database but must leave deploys to the server. */
   runDeploys?: boolean;
+  /** Replaces the HTTPS download of a static site bundle, for tests. */
+  downloadBundle?: BundleDownload;
 }) {
   const { db, config } = deps;
   const audit = new AuditLog(db);
@@ -63,7 +66,8 @@ export function createServices(deps: {
   });
   const queue = new DeployQueue({ db, engine, enabled: deps.runDeploys });
   const routes = new RouteSync({ db, caddy });
-  const deploys = new DeployService({ db, audit, projects, engine, queue, logs, files, releases, docker, caddy });
+  const downloadBundle = deps.downloadBundle ?? ((url: string) => downloadSiteBundle(url, { allowHttp: config.staticFetchAllowHttp ?? false }));
+  const deploys = new DeployService({ db, audit, projects, engine, queue, logs, files, releases, docker, caddy, downloadBundle });
   const host = new HostMonitor({ source: deps.hostSource });
   const metrics = new MetricsService({ docker, host, projects });
 

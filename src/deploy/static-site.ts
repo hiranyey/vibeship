@@ -4,8 +4,9 @@ import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { AppError } from '../errors.ts';
 import { CADDY_STATIC_ROOT, STATIC_DIR, STATIC_INDEX } from './layout.ts';
+import { parseZip } from './zip-site.ts';
 
-// Static projects: a site is a set of files, uploaded as a tar or tar.gz
+// Static projects: a site is a set of files, uploaded as a zip, tar or tar.gz
 // archive (or as files over MCP), written once to its own release folder and
 // served by Caddy's file server. Nothing here follows a link or trusts a path.
 
@@ -19,6 +20,8 @@ const MAX_PATH_LENGTH = 1024;
 export const STATIC_KEEP_RELEASES = 10;
 
 export const RELEASE_DIGEST_PATTERN = /^sha256:[a-f0-9]{64}$/;
+/** Compression ratio above which an unpacked zip is treated as a bomb. */
+export const STATIC_ZIP_MAX_RATIO = 100;
 
 export type SiteFile = { path: string; data: Buffer };
 
@@ -109,19 +112,44 @@ export function siteFromFiles(list: Array<{ path: string; content: string; encod
   return files;
 }
 
+export type ReadArchiveOptions = {
+  /** Strip this folder prefix from every path, e.g. `dist`. */
+  stripPrefix?: string;
+  /**
+   * When true, a single top-level folder that holds `index.html` is stripped,
+   * so a zip of `site/index.html` deploys the same as one of `index.html`.
+   */
+  unwrap?: boolean;
+};
+
 /**
- * Reads a tar or tar.gz archive into files. Only regular files and folders
- * are allowed: links, devices and anything else make it invalid, so nothing
- * in a release can point outside it.
+ * Reads a zip, tar or tar.gz archive into files. The format is taken from
+ * the content (magic bytes), not the file name. Only regular files and
+ * folders are allowed: links, devices and anything else make it invalid, so
+ * nothing in a release can point outside it.
  */
-export function readSiteArchive(bytes: Buffer): SiteFile[] {
-  if (bytes.length === 0) throw invalid('The archive is empty; send the site as a .tar.gz in the request body');
+export function readSiteArchive(bytes: Buffer, opts: ReadArchiveOptions = {}): SiteFile[] {
+  const files = parseSiteArchive(bytes);
+  const prepared = opts.stripPrefix || opts.unwrap ? unwrapSite(files, opts) : files;
+  checkSite(prepared);
+  return prepared;
+}
+
+/** Parses an archive without checking that it is a complete site. */
+export function parseSiteArchive(bytes: Buffer): SiteFile[] {
+  if (bytes.length === 0) throw invalid('The archive is empty; send the site as a zip, tar or tar.gz');
   if (bytes.length > STATIC_UPLOAD_LIMIT_BYTES) throw invalid(`The archive is larger than ${mib(STATIC_UPLOAD_LIMIT_BYTES)}`);
-  if (bytes.subarray(0, 4).equals(Buffer.from([0x50, 0x4b, 0x03, 0x04]))) {
-    throw invalid('Zip archives are not supported; send a .tar.gz, e.g. tar -czf site.tar.gz -C dist .');
+  const kind = archiveKind(bytes);
+  if (kind === 'zip') {
+    return parseZip(bytes, { maxRatio: STATIC_ZIP_MAX_RATIO, maxFiles: STATIC_MAX_FILES, maxUnpacked: STATIC_UNPACKED_LIMIT_BYTES })
+      .map((f) => {
+        const path = cleanSitePath(f.path);
+        if (path === null) throw invalid(`${JSON.stringify(f.path)} is not a file path`);
+        return { path, data: f.data };
+      });
   }
   let tar = bytes;
-  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+  if (kind === 'gzip') {
     try {
       // Headers and padding add at most 1.5 KiB a file on top of the content.
       tar = gunzipSync(bytes, { maxOutputLength: STATIC_UNPACKED_LIMIT_BYTES + STATIC_MAX_FILES * 1536 + 1024 * 1024 });
@@ -131,10 +159,58 @@ export function readSiteArchive(bytes: Buffer): SiteFile[] {
       }
       throw invalid(`The archive is not valid gzip: ${(err as Error).message}`);
     }
+    if (archiveKind(tar) === 'zip') return parseSiteArchive(tar);
+  } else if (kind !== 'tar') {
+    throw invalid('The body is not a zip, tar or tar.gz archive');
   }
-  const files = parseTar(tar);
-  checkSite(files);
-  return files;
+  return parseTar(tar);
+}
+
+/**
+ * Drops a wrapping folder so `index.html` sits at the top. `stripPrefix`
+ * names the folder; otherwise a single top-level folder is stripped when it
+ * holds `index.html` and nothing at the archive root does.
+ */
+export function unwrapSite(files: SiteFile[], opts: { stripPrefix?: string; unwrap?: boolean } = {}): SiteFile[] {
+  if (opts.stripPrefix !== undefined && opts.stripPrefix !== '') {
+    const prefix = cleanSitePath(opts.stripPrefix);
+    if (prefix === null) throw invalid('subdir must be a folder path inside the archive');
+    const stripped: SiteFile[] = [];
+    for (const f of files) {
+      if (f.path === prefix) throw invalid(`${prefix} is a file, not a folder`);
+      if (f.path.startsWith(`${prefix}/`)) stripped.push({ path: f.path.slice(prefix.length + 1), data: f.data });
+    }
+    if (stripped.length === 0) throw invalid(`The archive has no files under ${prefix}`);
+    return stripped;
+  }
+  if (!opts.unwrap) return files;
+  if (files.some((f) => f.path === STATIC_INDEX)) return files;
+  const tops = new Set(files.map((f) => f.path.split('/')[0]!));
+  if (tops.size !== 1) return files;
+  const top = [...tops][0]!;
+  if (!files.some((f) => f.path === `${top}/${STATIC_INDEX}`)) return files;
+  return files
+    .filter((f) => f.path.startsWith(`${top}/`))
+    .map((f) => ({ path: f.path.slice(top.length + 1), data: f.data }));
+}
+
+/** zip, gzip, tar, or unknown, from the leading bytes. */
+export function archiveKind(bytes: Buffer): 'zip' | 'gzip' | 'tar' | 'unknown' {
+  if (bytes.length >= 4 && bytes[0] === 0x50 && bytes[1] === 0x4b && (bytes[2] === 0x03 || bytes[2] === 0x05 || bytes[2] === 0x07) && (bytes[3] === 0x04 || bytes[3] === 0x06 || bytes[3] === 0x08)) {
+    return 'zip';
+  }
+  if (bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return 'gzip';
+  if (bytes.length >= 262 && bytes.subarray(257, 262).toString('latin1') === 'ustar') return 'tar';
+  if (bytes.length >= 512 && looksLikeTar(bytes)) return 'tar';
+  return 'unknown';
+}
+
+function looksLikeTar(bytes: Buffer): boolean {
+  const h = bytes.subarray(0, 512);
+  let sum = 0;
+  for (let i = 0; i < 512; i++) sum += i >= 148 && i < 156 ? 0x20 : h[i]!;
+  const stored = h.subarray(148, 156).toString('utf8').replace(/\0.*$/, '').trim();
+  return /^[0-7]+$/.test(stored) && parseInt(stored, 8) === sum;
 }
 
 const BLOCK = 512;
@@ -156,7 +232,7 @@ function parseTar(tar: Buffer): SiteFile[] {
       break;
     }
     if (!checksumOk(h)) {
-      throw invalid(headers === 0 ? 'The body is not a tar or tar.gz archive' : 'The archive is corrupt (bad header checksum)');
+      throw invalid(headers === 0 ? 'The body is not a zip, tar or tar.gz archive' : 'The archive is corrupt (bad header checksum)');
     }
     headers++;
     const type = h[156] === 0 ? '0' : String.fromCharCode(h[156]!);

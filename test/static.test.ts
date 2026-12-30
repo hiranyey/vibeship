@@ -98,8 +98,8 @@ test('links, devices and paths that leave the site are refused', () => {
 
 test('anything that is not a usable tar archive is refused with a reason', () => {
   assert.match(refusal(() => readSiteArchive(Buffer.alloc(0))), /^The archive is empty/);
-  assert.match(refusal(() => readSiteArchive(Buffer.from('PK\u0003\u0004rest-of-zip'))), /^Zip archives are not supported/);
-  assert.equal(refusal(() => readSiteArchive(Buffer.from('<html>not an archive</html>'.padEnd(1024)))), 'The body is not a tar or tar.gz archive');
+  assert.match(refusal(() => readSiteArchive(Buffer.from('PK\u0003\u0004rest-of-zip'))), /zip|truncated|corrupt|not a zip/i);
+  assert.equal(refusal(() => readSiteArchive(Buffer.from('<html>not an archive</html>'.padEnd(1024)))), 'The body is not a zip, tar or tar.gz archive');
   assert.match(refusal(() => readSiteArchive(Buffer.from([0x1f, 0x8b, 1, 2, 3]))), /^The archive is not valid gzip/);
   assert.equal(refusal(() => readSiteArchive(makeTar(SITE).subarray(0, 700))), 'The archive is truncated');
   assert.equal(refusal(() => readSiteArchive(makeTarGz([{ name: 'about.html', data: 'x' }]))), 'The site has no index.html at its top');

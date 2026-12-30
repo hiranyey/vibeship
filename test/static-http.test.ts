@@ -166,7 +166,7 @@ test('an agent ships a static page over MCP with no CI at all', async (t) => {
   assert.match(instructions, /prefer static/);
   assert.match(instructions, /Static setup order:\n1\. create_project \{ kind: "static"/);
   const tools = new Map((await client.listTools()).tools.map((x) => [x.name, x]));
-  for (const name of ['list_projects', 'get_project', 'get_status', 'get_container_logs', 'get_deploy_guide', 'create_project', 'update_project', 'deploy', 'set_env', 'stop', 'list_releases', 'upload_site']) {
+  for (const name of ['list_projects', 'get_project', 'get_status', 'get_container_logs', 'get_deploy_guide', 'create_project', 'update_project', 'deploy', 'set_env', 'stop', 'list_releases', 'upload_site', 'deploy_site_from_url']) {
     assert.match(tools.get(name)?.description ?? '', /static/i, `${name} mentions static projects`);
   }
   const kind = (tools.get('create_project')!.inputSchema.properties as Record<string, { enum?: string[]; description?: string }>).kind!;
@@ -207,6 +207,8 @@ test('the static guide states the real limits, and its workflow is the example f
   const ctx = guideContext(s, 'localhost');
   const text = renderDeployGuide({ ctx, kind: 'static' });
   assert.match(text, new RegExp(`At most ${STATIC_MAX_FILES} files`));
+  assert.match(text, /deploy_site_from_url/);
+  assert.match(text, /Archives are zip, tar or tar\.gz/);
   assert.match(text, new RegExp(`newest ${STATIC_KEEP_RELEASES} releases are kept`));
   assert.ok(text.includes(STATIC_WEBHOOK_JSON_MESSAGE.split(':')[0]!));
   assert.ok(text.includes('Cache-Control: no-cache'));
@@ -216,6 +218,7 @@ test('the static guide states the real limits, and its workflow is the example f
   assert.doesNotMatch(renderDeployGuide({ ctx, kind: 'image' }), /## Static sites/);
   assert.match(serverInstructions('localhost'), /"static"/);
   assert.match(shipNewAppPrompt('blog', 'static', 'localhost'), /upload_site/);
+  assert.match(shipNewAppPrompt('blog', 'static', 'localhost'), /deploy_site_from_url/);
   const p = s.projects.create(s.ctx, { kind: 'static', name: 'docs' });
   assert.match(renderDeployGuide({ ctx, project: snapshotProject(s, p) }), /Live release: none yet; releases kept: 0/);
 

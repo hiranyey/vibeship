@@ -7,7 +7,9 @@ import type { DeployEngine, DeployStatus } from '../deploy/engine.ts';
 import type { FileDrift, ProjectFiles } from '../deploy/files.ts';
 import type { DeployLogs, LogLine } from '../deploy/logs.ts';
 import type { DeployQueue } from '../deploy/queue.ts';
-import { checkSite, type SiteFile, siteDigest, STATIC_KEEP_RELEASES, type StaticReleases } from '../deploy/static-site.ts';
+import type { BundleDownload } from '../deploy/fetch-bundle.ts';
+import { checkSite, readSiteArchive, type SiteFile, siteDigest, STATIC_KEEP_RELEASES, type StaticReleases } from '../deploy/static-site.ts';
+import { SiteFromUrlInput } from '../schemas.ts';
 import type { ContainerSummary, DockerRunner, LifecycleAction } from '../docker/runner.ts';
 import { AppError, notFound } from '../errors.ts';
 import { DeployInput } from '../schemas.ts';
@@ -74,6 +76,7 @@ export class DeployService {
   readonly #releases: StaticReleases;
   readonly #docker: DockerRunner;
   readonly #caddy: CaddyApi;
+  readonly #downloadBundle: BundleDownload;
 
   constructor(deps: {
     db: Db;
@@ -86,6 +89,7 @@ export class DeployService {
     releases: StaticReleases;
     docker: DockerRunner;
     caddy: CaddyApi;
+    downloadBundle: BundleDownload;
   }) {
     this.#db = deps.db;
     this.#audit = deps.audit;
@@ -97,6 +101,7 @@ export class DeployService {
     this.#releases = deps.releases;
     this.#docker = deps.docker;
     this.#caddy = deps.caddy;
+    this.#downloadBundle = deps.downloadBundle;
   }
 
   /** Queues a deploy and returns at once; follow it with `get` and `logs`. */
@@ -157,6 +162,27 @@ export class DeployService {
     this.#pruneReleases(project.id);
     const release = this.#projects.listReleases(project.id).find((r) => r.digest === digest)!;
     return { release, deploy };
+  }
+
+  /**
+   * Downloads a zip, tar or tar.gz from `url`, stores it as a release and
+   * queues its deploy. Same checks as an uploaded archive, plus the download
+   * safety rules (https, public addresses, size cap).
+   */
+  async deploySiteFromUrl(
+    ctx: RequestContext,
+    projectId: number,
+    rawInput: unknown,
+    trigger: Exclude<DeployTrigger, 'recovery'>,
+  ): Promise<{ release: StaticRelease; deploy: Deploy }> {
+    const input = parseInput(SiteFromUrlInput, rawInput ?? {});
+    const project = this.#projects.get(projectId);
+    if (project.kind !== 'static') {
+      throw new AppError('validation', `${project.name} is ${project.kind === 'image' ? 'an image' : 'a compose'} project; only static projects take site uploads`);
+    }
+    const bytes = await this.#downloadBundle(input.url);
+    const files = readSiteArchive(bytes, { unwrap: true, stripPrefix: input.subdir });
+    return this.uploadSite(ctx, project.id, files, trigger);
   }
 
   /** The release a static deploy goes live with: the one named, or the newest upload. */

@@ -7,6 +7,7 @@ import type { RequestContext } from '../src/actor.ts';
 import { Db } from '../src/db/db.ts';
 import type { Lchown } from '../src/deploy/files.ts';
 import { migrate } from '../src/db/migrate.ts';
+import type { BundleDownload } from '../src/deploy/fetch-bundle.ts';
 import { createServices } from '../src/services/index.ts';
 import { FakeCaddy, FakeDocker, FakeHost } from './fakes.ts';
 
@@ -20,7 +21,7 @@ export const FAST_TIMING = { timeoutMs: 300, pollMs: 5, stableMs: 20 };
  * fake Docker and Caddy and a temporary STACK_ROOT (removed after the test
  * when `t` is given).
  */
-export function setup(t?: TestContext, opts: { lchown?: Lchown } = {}) {
+export function setup(t?: TestContext, opts: { lchown?: Lchown; downloadBundle?: BundleDownload; staticFetchAllowHttp?: boolean } = {}) {
   const db = new Db(':memory:');
   migrate(db);
   const userId = db.run(`INSERT INTO users (oidc_sub, email) VALUES ('user_1', 'me@example.com')`).lastInsertRowid;
@@ -32,13 +33,14 @@ export function setup(t?: TestContext, opts: { lchown?: Lchown } = {}) {
   const host = new FakeHost();
   const services = createServices({
     db,
-    config: { baseDomain: BASE_DOMAIN, masterKey: randomBytes(32), stackRoot, caddyAdminUrl: 'http://caddy-api:2019' },
+    config: { baseDomain: BASE_DOMAIN, masterKey: randomBytes(32), stackRoot, caddyAdminUrl: 'http://caddy-api:2019', staticFetchAllowHttp: opts.staticFetchAllowHttp },
     docker,
     caddy,
     probe: docker.probe,
     timing: FAST_TIMING,
     lchown: opts.lchown,
     hostSource: host,
+    downloadBundle: opts.downloadBundle,
   });
   return { ...services, db, ctx, userId, stackRoot, fakeDocker: docker, fakeCaddy: caddy, fakeHost: host };
 }

@@ -164,7 +164,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref }) => s.projects.listReleases(find(ref).id));
 
   tool('get_deploy_guide', 'read', {
-    description: 'How to ship an app to Vibeship, as markdown: image and registry conventions, persistent data, env vars and secrets, networking, health checks and rollback, the compose allowlist, a complete GitHub Actions workflow for the webhook, and troubleshooting with the exact error messages. With kind "static": how static sites (plain files served by Caddy, no container) are uploaded, what an archive may contain, how requests are served, going back to a release, and a CI workflow that posts the build as a .tar.gz. Without a project it is the general guide (optionally for one kind); with a project it fills in that project\'s real values (image, hostname, port, health path, data mount, env key names, live release, whether a webhook exists, last deploy). It never contains secret values, webhook URLs or tokens. Read it before creating or shipping a project.',
+    description: 'How to ship an app to Vibeship, as markdown: image and registry conventions, persistent data, env vars and secrets, networking, health checks and rollback, the compose allowlist, a complete GitHub Actions workflow for the webhook, and troubleshooting with the exact error messages. With kind "static": how static sites (plain files served by Caddy, no container) are uploaded, what an archive may contain, how requests are served, going back to a release, deploy_site_from_url for a bundle over 1 MiB, and a CI workflow that posts the build as a .tar.gz. Without a project it is the general guide (optionally for one kind); with a project it fills in that project\'s real values (image, hostname, port, health path, data mount, env key names, live release, whether a webhook exists, last deploy). It never contains secret values, webhook URLs or tokens. Read it before creating or shipping a project.',
     inputSchema: {
       project: project.optional(),
       kind: z.enum(['image', 'compose', 'static']).optional().describe('Only the parts for this kind of project: image (a container from a registry), compose (a compose file) or static (plain files, no container); ignored when project is given'),
@@ -186,7 +186,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
 
   server.registerPrompt('ship_new_app', {
     title: 'Ship a new app',
-    description: 'Walks through shipping a new app in the right order. Image: read the guide, create_project, set_env, rotate_webhook, the first CI push, then verify. Static (a site with no server code): read the guide, create_project, then upload_site for a small site or rotate_webhook and a CI workflow for a larger one, then verify.',
+    description: 'Walks through shipping a new app in the right order. Image: read the guide, create_project, set_env, rotate_webhook, the first CI push, then verify. Static (a site with no server code): read the guide, create_project, then upload_site for a small site, deploy_site_from_url for a bundle over 1 MiB, or rotate_webhook and a CI workflow, then verify.',
     argsSchema: {
       project: z.string().describe('The new project\'s name: a lowercase slug'),
       kind: z.enum(['image', 'compose', 'static']).optional().describe('image (default): a container image from a registry; compose: a compose file; static: plain files such as a built Vite site, served with no container'),
@@ -198,7 +198,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   // Deploy
 
   tool('create_project', 'deploy', {
-    description: 'Creates an image, compose or static project. Image projects need imageRef (without a digest) and containerPort; compose projects need composeYaml, routedService (the service to route to) and port; static projects (plain HTML, CSS and JS, served by Caddy with no container) need nothing more, and take spa: true for a single-page app. The hostname defaults to <name>.<base domain>. Nothing runs until you deploy, or for static projects until you upload_site.',
+    description: 'Creates an image, compose or static project. Image projects need imageRef (without a digest) and containerPort; compose projects need composeYaml, routedService (the service to route to) and port; static projects (plain HTML, CSS and JS, served by Caddy with no container) need nothing more, and take spa: true for a single-page app. The hostname defaults to <name>.<base domain>. Nothing runs until you deploy, or for static projects until you upload_site or deploy_site_from_url.',
     inputSchema: {
       kind: z.enum(['image', 'compose', 'static']).describe('image: one container from a registry image; compose: a compose file with helpers such as a database; static: plain files (HTML, CSS, JS, images) served by Caddy with no container, best for any site with no server code'),
       name: z.string().describe('Lowercase slug: letters, digits and hyphens, starting with a letter'),
@@ -235,7 +235,7 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref, ...changes }) => s.projects.update(ctx, find(ref).id, defined(changes)));
 
   tool('upload_site', 'deploy', {
-    description: 'Uploads a static project\'s files as a new release and deploys it: no image, container or CI needed. Send every file of the site, with index.html at the top; paths are relative, like "index.html" or "assets/app.js". Text files go as they are; binary files (images, fonts) as base64 with encoding "base64". The whole request is limited to 1 MiB, so for larger sites use the webhook with a .tar.gz instead (see get_deploy_guide). Returns the release and the deploy id; follow it with get_deploy_logs.',
+    description: 'Uploads a static project\'s files as a new release and deploys it: no image, container or CI needed. Send every file of the site, with index.html at the top; paths are relative, like "index.html" or "assets/app.js". Text files go as they are; binary files (images, fonts) as base64 with encoding "base64". The whole request is limited to 1 MiB, so for larger sites call deploy_site_from_url with a URL to a zip, tar.gz or tar bundle, or use the webhook (see get_deploy_guide). Returns the release and the deploy id; follow it with get_deploy_logs.',
     inputSchema: {
       project,
       files: z.array(z.object({
@@ -248,6 +248,20 @@ export function createMcpServer({ services: s, principal, publicUrl, baseDomain 
   }, ({ project: ref, files }) => {
     const p = find(ref);
     const { release, deploy } = s.deploys.uploadSite(ctx, p.id, siteFromFiles(files), 'mcp');
+    return { release, deployId: deploy.id, status: deploy.status, next: `Call get_deploy_logs with deployId ${deploy.id} until it is healthy or failed.` };
+  });
+
+  tool('deploy_site_from_url', 'deploy', {
+    description: 'Downloads a static site bundle from a URL and deploys it as a new release. Use this for sites over 1 MiB, which upload_site cannot send. The URL must be https (http only if the server allows it) and must not resolve to a private, loopback or link-local address. The bundle may be a .zip, .tar.gz, .tgz or .tar, detected from its content; at most 50 MiB compressed, 200 MiB unpacked and 10,000 files. If the archive has a single top-level folder wrapping index.html, that folder is stripped; pass subdir to strip a named folder such as dist. Returns the same shape as upload_site: the release and the deploy id.',
+    inputSchema: {
+      project,
+      url: z.string().min(1).describe('https URL of a zip, tar.gz or tar of the site'),
+      subdir: z.string().min(1).optional().describe('Folder inside the archive whose contents are the site, e.g. dist'),
+    },
+    annotations: { ...write, openWorldHint: true },
+  }, async ({ project: ref, url, subdir }) => {
+    const p = find(ref);
+    const { release, deploy } = await s.deploys.deploySiteFromUrl(ctx, p.id, defined({ url, subdir }), 'mcp');
     return { release, deployId: deploy.id, status: deploy.status, next: `Call get_deploy_logs with deployId ${deploy.id} until it is healthy or failed.` };
   });
 
